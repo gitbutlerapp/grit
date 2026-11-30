@@ -850,3 +850,85 @@ fn switch_merge_and_restore_non_utf8_tracked_paths_on_clean_tree() {
         grit_status.untracked
     );
 }
+
+/// Issue #2595: staged index-vs-tree diff must keep distinct non-UTF-8 paths apart.
+#[test]
+fn staged_diff_distinct_non_utf8_paths_match_git() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+    git(root, &["init", "-q", "--template=", "-b", "main"]);
+    let path_a = b"same-\xfe";
+    let path_b = b"same-\xff";
+    for path in [path_a, path_b] {
+        write_non_utf8_path(root, path, b"old\n");
+    }
+    git(root, &["add", "--all"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    for path in [path_a, path_b] {
+        write_non_utf8_path(root, path, b"new\n");
+    }
+    git(root, &["add", "--all"]);
+    let git_names: Vec<Vec<u8>> = Command::new("git")
+        .current_dir(root)
+        .args(["diff", "--cached", "--name-only", "-z"])
+        .output()
+        .expect("git diff --cached")
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_vec())
+        .collect();
+    assert_eq!(git_names.len(), 2);
+    assert_ne!(git_names[0], git_names[1]);
+
+    let repo = open_repo(root);
+    let index = repo
+        .index()
+        .load(&grit_lib::index::IndexLoadOptions::default())
+        .expect("index");
+    let head_tree = repo.head_tree().expect("head tree");
+    let staged = repo
+        .diff()
+        .index_to_tree(&index, head_tree.as_ref(), &TreeDiffOptions::default())
+        .expect("index_to_tree")
+        .entries;
+    assert_eq!(staged.len(), 2, "{staged:?}");
+    assert_ne!(staged[0], staged[1]);
+    let mut grit_paths: Vec<Vec<u8>> = staged
+        .iter()
+        .map(|e| repo_relpath::storage_bytes(e.path()).into_owned())
+        .collect();
+    grit_paths.sort();
+    let mut expect = git_names;
+    expect.sort();
+    assert_eq!(grit_paths, expect);
+
+    let status = repo
+        .status()
+        .run(
+            &StatusOptions {
+                write_index: false,
+                ..StatusOptions::default()
+            },
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("status");
+    assert_eq!(status.staged.len(), 2);
+    assert_ne!(status.staged[0], status.staged[1]);
+}

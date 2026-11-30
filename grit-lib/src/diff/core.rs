@@ -3905,7 +3905,7 @@ fn diff_index_to_tree_flatten(
 
     // Check index entries against tree
     for ie in &index.entries {
-        let path = String::from_utf8_lossy(&ie.path).to_string();
+        let path = crate::repo_relpath::storage_string(&ie.path);
         if ie.stage() == 0 && ie.intent_to_add() {
             // Intent-to-add entries are not "staged" for diff-index / status
             // (matches Git: `git diff --cached` is empty for `-N` paths).
@@ -4074,7 +4074,7 @@ fn diff_index_to_tree_with_cache_tree(
     while idx_cursor < index.entries.len() {
         let ie = &index.entries[idx_cursor];
         idx_cursor += 1;
-        let path = String::from_utf8_lossy(&ie.path).to_string();
+        let path = crate::repo_relpath::storage_string(&ie.path);
         if ie.stage() == 0 && ie.intent_to_add() {
             continue;
         }
@@ -4249,9 +4249,9 @@ fn diff_index_tree_at(
                 *walk.idx_cursor += 1;
                 return Ok(());
             }
-            let dir = String::from_utf8_lossy(dir_prefix);
-            let head_flat = flatten_tree(walk.odb, tree_oid, dir.as_ref())?;
-            let index_flat = flatten_tree(walk.odb, &entry.oid, dir.as_ref())?;
+            let dir = crate::repo_relpath::storage_string(dir_prefix);
+            let head_flat = flatten_tree(walk.odb, tree_oid, &dir)?;
+            let index_flat = flatten_tree(walk.odb, &entry.oid, &dir)?;
             let mut stage0_paths = std::collections::BTreeSet::new();
             let mut tree_map = std::collections::BTreeMap::new();
             diff_flattened_subtrees(
@@ -4341,7 +4341,7 @@ fn diff_index_tree_at(
                                 || crate::index::canon_mode(t_entry.mode)
                                     != crate::index::canon_mode(ie.mode)
                             {
-                                let path = String::from_utf8_lossy(&ie.path).into_owned();
+                                let path = crate::repo_relpath::storage_string(&ie.path);
                                 let tree_mode = crate::index::canon_mode(t_entry.mode);
                                 let index_mode = crate::index::canon_mode(ie.mode);
                                 walk.result.push(DiffEntry {
@@ -4412,7 +4412,7 @@ fn emit_index_tree_deleted(
     if ignore_submodules && entry.mode == FileMode::GITLINK {
         return Ok(());
     }
-    let path = String::from_utf8_lossy(&join_index_path(dir_prefix, &entry.name)).into_owned();
+    let path = crate::repo_relpath::storage_string(&join_index_path(dir_prefix, &entry.name));
     if is_tree_mode(entry.mode) {
         for fe in flatten_tree(odb, &entry.oid, &path)? {
             if ignore_submodules && fe.mode == FileMode::GITLINK {
@@ -4458,7 +4458,7 @@ fn emit_index_tree_added(walk: &mut DiffIndexTreeWalk<'_, '_>, dir_prefix: &[u8]
     })?;
     match ie_kind {
         IndexLevelKind::Blob { entry: ie, .. } => {
-            let path = String::from_utf8_lossy(&ie.path).into_owned();
+            let path = crate::repo_relpath::storage_string(&ie.path);
             *walk.idx_cursor += 1;
             walk.result.push(DiffEntry {
                 status: DiffStatus::Added,
@@ -4480,7 +4480,7 @@ fn emit_index_tree_added(walk: &mut DiffIndexTreeWalk<'_, '_>, dir_prefix: &[u8]
                     entry.path == path_slash && entry.is_sparse_directory_placeholder()
                 })
             {
-                let dir = String::from_utf8_lossy(if dir_prefix.is_empty() {
+                let dir = crate::repo_relpath::storage_string(if dir_prefix.is_empty() {
                     name
                 } else {
                     &full_path
@@ -4488,7 +4488,7 @@ fn emit_index_tree_added(walk: &mut DiffIndexTreeWalk<'_, '_>, dir_prefix: &[u8]
                 emit_flattened_subtree_as_added(
                     walk.odb,
                     &entry.oid,
-                    dir.as_ref(),
+                    &dir,
                     walk.ignore_submodules,
                     walk.result,
                 )?;
@@ -4504,7 +4504,7 @@ fn emit_index_tree_added(walk: &mut DiffIndexTreeWalk<'_, '_>, dir_prefix: &[u8]
                 if walk.ignore_submodules && ie.mode == FileMode::GITLINK {
                     continue;
                 }
-                let path = String::from_utf8_lossy(&ie.path).into_owned();
+                let path = crate::repo_relpath::storage_string(&ie.path);
                 walk.result.push(DiffEntry {
                     status: DiffStatus::Added,
                     old_path: None,
@@ -6204,7 +6204,7 @@ fn diff_index_to_worktree_inner(
         for ie in &index.entries {
             poll_diff_cancel(&options, owner_poll.as_ref())?;
             if ie.stage() != 0 {
-                let path = String::from_utf8_lossy(&ie.path).to_string();
+                let path = crate::repo_relpath::storage_string(&ie.path);
                 let rank = match ie.stage() {
                     2 => 0u8,
                     3 => 1u8,
@@ -8926,13 +8926,13 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
         extras
             .restrict_to_paths
             .as_ref()
-            .is_none_or(|limit| limit.contains(&*String::from_utf8_lossy(&ie.path)))
+            .is_none_or(|limit| limit.contains(&crate::repo_relpath::storage_string(&ie.path)))
     };
     for ie in &index.entries {
         if ie.stage() != 0 || !in_scope(ie) {
             continue;
         }
-        let path = String::from_utf8_lossy(&ie.path).to_string();
+        let path = crate::repo_relpath::storage_string(&ie.path);
         index_entries.insert(&ie.path, ie);
         index_paths.insert(path);
         stage0_paths.insert(ie.path.clone());
@@ -8949,7 +8949,7 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
         if stage0_paths.contains(&ie.path) {
             continue;
         }
-        unmerged_only_paths.insert(String::from_utf8_lossy(&ie.path).into_owned());
+        unmerged_only_paths.insert(crate::repo_relpath::storage_string(&ie.path));
     }
 
     // Union of tree paths + index paths
@@ -8974,8 +8974,9 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
         {
             continue;
         }
+        let path_key = crate::repo_relpath::storage_bytes(path);
         if index_entries
-            .get(path.as_bytes())
+            .get(path_key.as_ref())
             .is_some_and(|ie| ie.skip_worktree())
         {
             // Sparse checkout: `git diff <rev>` does not report tree↔worktree drift for
@@ -8983,7 +8984,7 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
             continue;
         }
         if index_entries
-            .get(path.as_bytes())
+            .get(path_key.as_ref())
             .is_some_and(|ie| ie.assume_unchanged())
         {
             continue;
@@ -8994,12 +8995,12 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
         // Gitlink entries (submodules) — compare HEAD commit, not file content.
         let is_gitlink = tree_entry.is_some_and(|te| te.mode == FileMode::GITLINK)
             || index_entries
-                .get(path.as_bytes())
+                .get(path_key.as_ref())
                 .is_some_and(|ie| ie.mode == FileMode::GITLINK);
         if is_gitlink {
             let sub_dir = work_tree.join(path);
             let index_gitlink_oid = index_entries
-                .get(path.as_bytes())
+                .get(path_key.as_ref())
                 .filter(|ie| ie.mode == FileMode::GITLINK)
                 .map(|ie| ie.oid);
             match (tree_entry, index_gitlink_oid) {
@@ -9137,7 +9138,7 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
         match (tree_entry, wt_meta) {
             (Some(te), Some(ref meta)) => {
                 let tree_mode = crate::index::canon_mode(te.mode);
-                let Some(ie) = index_entries.get(path.as_bytes()) else {
+                let Some(ie) = index_entries.get(path_key.as_ref()) else {
                     continue;
                 };
                 let wt_mode =
@@ -9153,7 +9154,7 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
                 }
 
                 let file_attrs = file_attrs_for(path);
-                let idx_ent = index_entries.get(path.as_bytes()).copied();
+                let idx_ent = index_entries.get(path_key.as_ref()).copied();
 
                 // Staged mode (same blob as `HEAD`, different mode recorded in the index) with
                 // the worktree still matching the index. `core.filemode=false` does not discard
@@ -9256,7 +9257,7 @@ pub fn diff_tree_to_worktree_with_git_dir_and_rules_extras(
             (None, Some(ref meta)) => {
                 // In index but not in tree, and exists in worktree
                 let file_attrs = file_attrs_for(path);
-                let idx_ent = index_entries.get(path.as_bytes()).copied();
+                let idx_ent = index_entries.get(path_key.as_ref()).copied();
                 let wt_oid = materialize_worktree_blob(
                     odb,
                     &file_path,
@@ -12215,6 +12216,10 @@ mod diff_index_to_tree_cache_tree_tests {
     }
 
     fn index_entry(path: &str, mode: FileMode, oid: ObjectId) -> IndexEntry {
+        index_entry_bytes(path.as_bytes(), mode, oid)
+    }
+
+    fn index_entry_bytes(path: &[u8], mode: FileMode, oid: ObjectId) -> IndexEntry {
         IndexEntry {
             ctime_sec: 0,
             ctime_nsec: 0,
@@ -12229,7 +12234,7 @@ mod diff_index_to_tree_cache_tree_tests {
             oid,
             flags: path.len().min(0xfff) as u16,
             flags_extended: None,
-            path: path.as_bytes().to_vec(),
+            path: path.to_vec(),
             base_index_pos: 0,
         }
     }
@@ -12486,6 +12491,67 @@ mod diff_index_to_tree_cache_tree_tests {
             odb.write(ObjectKind::Blob, changed).expect("blob")
         );
         assert_eq!(fast[0].new_oid, oid);
+    }
+
+    #[test]
+    fn diff_index_to_tree_preserves_distinct_non_utf8_staged_paths() {
+        let temp = TempDir::new().expect("tempdir");
+        let odb = Odb::new(temp.path());
+        let old_blob = odb.write(ObjectKind::Blob, b"old\n").expect("blob");
+        let new_blob = odb.write(ObjectKind::Blob, b"new\n").expect("blob");
+        let paths: [&[u8]; 2] = [b"same-\xfe", b"same-\xff"];
+
+        let mut head_index = Index::new();
+        for path in paths {
+            head_index.add_or_replace(index_entry_bytes(path, FileMode::REGULAR, old_blob));
+        }
+        let head_tree = write_tree_from_index(&odb, &head_index, "").expect("head tree");
+
+        let mut index = head_index;
+        for path in paths {
+            index.get_mut(path, 0).expect("entry").oid = new_blob;
+        }
+        let cache = build_cache_tree_from_index(&odb, &index).expect("cache-tree");
+        index.set_cache_tree(cache);
+
+        let fast = diff_index_to_tree(&odb, &index, Some(&head_tree), false).expect("fast");
+        let flat =
+            diff_index_to_tree_flatten_reference(&odb, &index, &head_tree, false).expect("flat");
+        assert_eq!(fast, flat);
+        assert_eq!(fast.len(), 2, "{fast:?}");
+        assert_ne!(
+            fast[0], fast[1],
+            "staged entries must differ by path identity"
+        );
+        assert_eq!(fast[0].old_oid, fast[1].old_oid);
+        assert_eq!(fast[0].new_oid, fast[1].new_oid);
+        let mut decoded: Vec<Vec<u8>> = fast
+            .iter()
+            .map(|e| crate::repo_relpath::storage_bytes(e.path()).into_owned())
+            .collect();
+        decoded.sort();
+        let mut expected: Vec<Vec<u8>> = paths.iter().map(|p| p.to_vec()).collect();
+        expected.sort();
+        assert_eq!(decoded, expected);
+        for entry in &fast {
+            assert!(entry.path().starts_with("grit+pathhex:"));
+        }
+    }
+
+    #[test]
+    fn diff_index_to_tree_utf8_staged_paths_stay_plain_strings() {
+        let temp = TempDir::new().expect("tempdir");
+        let odb = Odb::new(temp.path());
+        let old_blob = odb.write(ObjectKind::Blob, b"old\n").expect("blob");
+        let new_blob = odb.write(ObjectKind::Blob, b"new\n").expect("blob");
+        let mut head_index = Index::new();
+        head_index.add_or_replace(index_entry("plain.txt", FileMode::REGULAR, old_blob));
+        let head_tree = write_tree_from_index(&odb, &head_index, "").expect("head tree");
+        let mut index = head_index;
+        index.get_mut(b"plain.txt", 0).expect("entry").oid = new_blob;
+        let diffs = diff_index_to_tree(&odb, &index, Some(&head_tree), false).expect("diff");
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path(), "plain.txt");
     }
 
     #[test]
