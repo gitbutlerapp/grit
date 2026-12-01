@@ -2,7 +2,6 @@
 
 mod support;
 
-use grit_lib::objects::FileMode;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -15,6 +14,46 @@ use grit_lib::progress::CancelToken;
 use grit_lib::progress::NullProgress;
 use grit_lib::repo::Repository;
 use grit_test_support::git;
+
+fn backdate_to_epoch(path: &Path) {
+    let t = filetime::FileTime::from_unix_time(946_684_800, 0);
+    filetime::set_file_mtime(path, t).expect("backdate");
+}
+
+fn split_index_repo_with_staged_change() -> (tempfile::TempDir, Repository, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_root = tmp.path();
+    git(repo_root, &["init", "-q", "-b", "main", "."]);
+    git(repo_root, &["config", "user.email", "t@example.com"]);
+    git(repo_root, &["config", "user.name", "Test"]);
+    fs::write(repo_root.join("file.txt"), b"base\n").expect("write");
+    git(repo_root, &["add", "file.txt"]);
+    git(repo_root, &["commit", "-qm", "base"]);
+    git(
+        repo_root,
+        &[
+            "-c",
+            "splitIndex.maxPercentChange=100",
+            "update-index",
+            "--split-index",
+        ],
+    );
+    fs::write(repo_root.join("file.txt"), b"staged\n").expect("rewrite");
+    git(
+        repo_root,
+        &["-c", "splitIndex.maxPercentChange=100", "add", "file.txt"],
+    );
+    let grit_repo = Repository::open(
+        &repo_root.join(".git"),
+        &RepositoryOptions::empty().with_work_tree(repo_root),
+    )
+    .expect("open grit repo");
+    let shared = support::list_sharedindex_paths(grit_repo.git_dir())
+        .into_iter()
+        .next()
+        .expect("sharedindex");
+    (tmp, grit_repo, shared)
+}
 
 fn index_digest(path: &Path) -> String {
     let out = Command::new("sha256sum")
@@ -55,6 +94,114 @@ fn repo_with_stale_index_stat(file_count: usize) -> (tempfile::TempDir, Reposito
     )
     .expect("open grit repo");
     (tmp, grit_repo)
+}
+
+#[test]
+fn status_write_index_false_leaves_split_shared_index_bytes_and_mtime() {
+    let (_tmp, grit_repo, shared_path) = split_index_repo_with_staged_change();
+    let index_path = grit_repo.index().path();
+    let digest_before = format!(
+        "{} {}",
+        index_digest(&index_path),
+        index_digest(&shared_path)
+    );
+    backdate_to_epoch(&shared_path);
+    backdate_to_epoch(&index_path);
+    let index_mtime_before = fs::metadata(&index_path)
+        .expect("index metadata")
+        .modified()
+        .expect("mtime");
+    let shared_mtime_before = fs::metadata(&shared_path)
+        .expect("shared metadata")
+        .modified()
+        .expect("mtime");
+
+    let model = grit_repo
+        .status()
+        .run(
+            &StatusOptions::default().with_write_index(false),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("status");
+    assert_eq!(model.staged.len(), 1);
+
+    assert_eq!(
+        format!(
+            "{} {}",
+            index_digest(&index_path),
+            index_digest(&shared_path)
+        ),
+        digest_before
+    );
+    assert_eq!(
+        fs::metadata(&index_path)
+            .expect("index metadata")
+            .modified()
+            .expect("mtime"),
+        index_mtime_before
+    );
+    assert_eq!(
+        fs::metadata(&shared_path)
+            .expect("shared metadata")
+            .modified()
+            .expect("mtime"),
+        shared_mtime_before
+    );
+}
+
+#[test]
+fn status_write_index_true_freshens_split_shared_index_mtime_only() {
+    let (_tmp, grit_repo, shared_path) = split_index_repo_with_staged_change();
+    let index_path = grit_repo.index().path();
+    let digest_before = format!(
+        "{} {}",
+        index_digest(&index_path),
+        index_digest(&shared_path)
+    );
+    backdate_to_epoch(&shared_path);
+    let index_mtime_before = fs::metadata(&index_path)
+        .expect("index metadata")
+        .modified()
+        .expect("mtime");
+    let shared_mtime_before = fs::metadata(&shared_path)
+        .expect("shared metadata")
+        .modified()
+        .expect("mtime");
+
+    let model = grit_repo
+        .status()
+        .run(
+            &StatusOptions::default().with_write_index(true),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("status");
+    assert_eq!(model.staged.len(), 1);
+
+    assert_eq!(
+        format!(
+            "{} {}",
+            index_digest(&index_path),
+            index_digest(&shared_path)
+        ),
+        digest_before
+    );
+    assert_eq!(
+        fs::metadata(&index_path)
+            .expect("index metadata")
+            .modified()
+            .expect("mtime"),
+        index_mtime_before
+    );
+    assert!(
+        fs::metadata(&shared_path)
+            .expect("shared metadata")
+            .modified()
+            .expect("mtime")
+            > shared_mtime_before,
+        "write_index true must freshen shared split index mtime"
+    );
 }
 
 #[test]

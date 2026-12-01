@@ -2239,6 +2239,17 @@ impl Repository {
         path: &std::path::Path,
         parse_ctx: crate::index::IndexParseContext,
     ) -> crate::error::Result<Index> {
+        self.load_index_at_preserving_sparse_with_freshen(path, parse_ctx, true)
+    }
+
+    /// Like [`Self::load_index_at_preserving_sparse`], but when `freshen_split_index` is
+    /// `false` split-index resolution does not touch the shared index mtime.
+    pub(crate) fn load_index_at_preserving_sparse_with_freshen(
+        &self,
+        path: &std::path::Path,
+        parse_ctx: crate::index::IndexParseContext,
+        freshen_split_index: bool,
+    ) -> crate::error::Result<Index> {
         crate::trace::trace_span!("grit.index.read");
         let cfg = self
             .config()
@@ -2251,7 +2262,12 @@ impl Repository {
             Some(cfg.as_ref()),
             parse_ctx,
         )?;
-        crate::split_index::resolve_split_index_if_needed(&mut idx, &self.git_dir, path)?;
+        crate::split_index::resolve_split_index_if_needed_with_freshen(
+            &mut idx,
+            &self.git_dir,
+            path,
+            freshen_split_index,
+        )?;
         if idx.source_mtime.is_none() {
             idx.source_mtime = crate::index::index_file_mtime(path);
         }

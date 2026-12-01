@@ -134,8 +134,8 @@ pub struct StatusOptions {
     /// When `true`, count entries on `refs/stash` (reads the stash reflog).
     pub count_stash: bool,
     /// When `false`, stat refresh and untracked-cache updates stay in memory only: `.git/index`
-    /// is not rewritten and interrupted rewrite recovery is not attempted. Embedders that need
-    /// read-only status (for example when `GIT_OPTIONAL_LOCKS=0`) set this to `false`; the
+    /// is not rewritten, split-index shared files are not freshened, and interrupted rewrite
+    /// recovery is not attempted. Embedders that need read-only status set this to `false`; the
     /// default is `true`.
     pub write_index: bool,
 }
@@ -2537,8 +2537,10 @@ fn embedded_unregistered_git_repositories(
 /// rewrite `.git/index` after refreshing cached stat data (and may finish an interrupted rewrite
 /// apply). If another command updates the index after this call loaded it (for example a
 /// concurrent commit), the opportunistic write is skipped so the fresher on-disk index is kept.
-/// Set `write_index` to `false` or capture `GIT_OPTIONAL_LOCKS=0` in the environment for
-/// read-only status that leaves the index file untouched.
+/// Set `write_index` to `false` for read-only status that leaves `.git/index` and any
+/// split-index shared file untouched. The CLI's `--no-optional-locks` / `GIT_OPTIONAL_LOCKS=0`
+/// path keeps `write_index` at its default (`true`) but still avoids rewriting `.git/index`;
+/// it may freshen a split index's shared file, matching Git.
 pub(crate) fn status(
     repo: &Repository,
     opts: &StatusOptions,
@@ -2571,9 +2573,10 @@ pub(crate) fn status(
     // Load without expanding sparse-directory placeholders; expand only directories
     // a pathspec may reach so read-mostly status stays on Git's sparse index shape.
     let index_path = repo.index_path_for_env()?;
-    let mut index = repo.load_index_at_preserving_sparse(
+    let mut index = repo.load_index_at_preserving_sparse_with_freshen(
         &index_path,
         crate::index::IndexParseContext::from_policy(repo.thread_policy()),
+        opts.write_index,
     )?;
     let index_mtime = index.source_mtime;
     if !opts.pathspec.is_entire_tree() {
