@@ -2485,6 +2485,23 @@ impl ReftableStack {
     pub fn open(git_dir: &Path) -> Result<Self> {
         let reftable_dir = git_dir.join("reftable");
         fs::create_dir_all(&reftable_dir).map_err(Error::Io)?;
+        Self::open_tables_list_in(reftable_dir)
+    }
+
+    /// Open a reftable stack only when `reftable/tables.list` already exists.
+    ///
+    /// Does not create directories; used when listing must not materialize an
+    /// empty per-worktree stack (linked worktrees may have no local tables yet).
+    pub(crate) fn open_existing(git_dir: &Path) -> Result<Option<Self>> {
+        let reftable_dir = git_dir.join("reftable");
+        let tables_list = reftable_dir.join("tables.list");
+        if !tables_list.is_file() {
+            return Ok(None);
+        }
+        Self::open_tables_list_in(reftable_dir).map(Some)
+    }
+
+    fn open_tables_list_in(reftable_dir: PathBuf) -> Result<Self> {
         let tables_list = reftable_dir.join("tables.list");
         let table_names = match fs::read_to_string(&tables_list) {
             Ok(content) => parse_tables_list_content(&content),
@@ -3917,10 +3934,44 @@ fn push_list_ref_entry(git_dir: &Path, rec: &RefRecord, out: &mut Vec<(String, O
     }
 }
 
+fn reftable_ref_stored_in_worktree_stack(git_dir: &Path, refname: &str) -> bool {
+    refname == "HEAD"
+        || refname.starts_with("refs/worktree/")
+        || (git_dir.join("commondir").is_file() && refname.starts_with("refs/bisect/"))
+}
+
 /// List all refs in a reftable repo under a given prefix.
 pub(crate) fn reftable_list_refs(git_dir: &Path, prefix: &str) -> Result<Vec<(String, ObjectId)>> {
-    let stack = ReftableStack::open(git_dir)?;
-    stack.list_refs_under_prefix(git_dir, prefix)
+    let common = crate::refs::common_dir(git_dir);
+    match &common {
+        Some(stack_root) if stack_root != git_dir => {
+            let mut by_name: std::collections::BTreeMap<String, ObjectId> =
+                std::collections::BTreeMap::new();
+
+            if let Some(stack) = ReftableStack::open_existing(stack_root)? {
+                for (name, oid) in stack.list_refs_under_prefix(git_dir, prefix)? {
+                    if reftable_ref_stored_in_worktree_stack(git_dir, &name) {
+                        continue;
+                    }
+                    by_name.insert(name, oid);
+                }
+            }
+
+            if let Some(stack) = ReftableStack::open_existing(git_dir)? {
+                for (name, oid) in stack.list_refs_under_prefix(git_dir, prefix)? {
+                    by_name.insert(name, oid);
+                }
+            }
+
+            let mut out: Vec<_> = by_name.into_iter().collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(out)
+        }
+        _ => {
+            let stack = ReftableStack::open(git_dir)?;
+            stack.list_refs_under_prefix(git_dir, prefix)
+        }
+    }
 }
 
 /// Whether a reflog entry should be written for `storage_refname`, mirroring
