@@ -8,7 +8,7 @@ use grit_lib::config::environment::RepositoryOptions;
 use grit_lib::index::split_index::{
     format_dump_split_index_file, resolve_split_index_if_needed, WriteSplitIndexRequest,
 };
-use grit_lib::index::Index;
+use grit_lib::index::{Index, IndexEntry, IndexLoadOptions};
 use grit_lib::porcelain::paths::{move_path, RemoveOptions};
 use grit_lib::repo::Repository;
 use std::fs;
@@ -544,6 +544,132 @@ fn issue_2003_split_index_rm_mv_many_files_status_matches_git() {
         git(root, &["ls-files"]).contains("f0040-renamed.txt"),
         "renamed path must appear in merged index"
     );
+}
+
+/// Regression for <https://github.com/gitbutlerapp/grit/issues/2599>: split-index writes must keep
+/// resolve-undo (`REUC`) on the primary `.git/index`, not drop them when editing unrelated paths.
+#[test]
+fn issue_2599_split_index_preserves_resolve_undo_on_unrelated_edit() {
+    for (label, max_pct) in [("reuse-shared", 100_u32), ("rebuild-shared", 0_u32)] {
+        issue_2599_split_index_preserves_resolve_undo_on_unrelated_edit_one(label, max_pct);
+    }
+}
+
+fn issue_2599_split_index_preserves_resolve_undo_on_unrelated_edit_one(label: &str, max_pct: u32) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("in")).expect("in");
+    std::fs::create_dir_all(root.join("out")).expect("out");
+    git(root, &["init", "-q", "-b", "main", "."]);
+    git(root, &["config", "user.email", "f@example.invalid"]);
+    git(root, &["config", "user.name", "Fixture"]);
+    append_git_config(
+        &root.join(".git"),
+        &format!("[core]\n\tsplitIndex = true\n[splitIndex]\n\tmaxPercentChange = {max_pct}\n"),
+    );
+    std::fs::write(root.join("in/a"), "base\n").expect("write in/a");
+    std::fs::write(root.join("out/b"), "other\n").expect("write out/b");
+    git(root, &["add", "--all"]);
+    git(root, &["commit", "-qm", "base"]);
+
+    let oid = git(root, &["rev-parse", "HEAD:out/b"]).trim().to_string();
+    let mut index_info = format!("0 {}\tout/b\n", "0".repeat(40));
+    for stage in 1..=3 {
+        index_info.push_str(&format!("100644 {oid} {stage}\tout/b\n"));
+    }
+    use std::io::Write;
+    let mut child = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .spawn()
+        .expect("spawn index-info");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(index_info.as_bytes())
+        .expect("write index-info");
+    let status = child.wait().expect("wait index-info");
+    assert!(status.success(), "index-info failed");
+
+    git(root, &["add", "out/b"]);
+    std::fs::write(root.join("in/a"), "new\n").expect("staged in/a change");
+    git(root, &["add", "in/a"]);
+    git_update_index_split(root);
+
+    let before = git(root, &["ls-files", "--resolve-undo"]);
+    let before_lines: Vec<&str> = before.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        before_lines.len(),
+        3,
+        "{label}: expected 3 resolve-undo records"
+    );
+
+    let repo = Repository::discover(Some(root), &RepositoryOptions::empty()).expect("open");
+    let file = repo.index();
+    let mut lock = file.begin_update().expect("lock");
+    let mut index = file.load(&IndexLoadOptions::default()).expect("load");
+    let tree = repo
+        .references()
+        .head()
+        .expect("head")
+        .tree(repo.odb())
+        .expect("tree")
+        .expect("HEAD tree");
+    let old = repo
+        .odb()
+        .tree_entry_at_path(&tree, b"in/a")
+        .expect("in/a in tree")
+        .expect("in/a entry");
+    let selected = index.get_mut(b"in/a", 0).expect("in/a stage 0 in index");
+    *selected = IndexEntry::new(b"in/a".to_vec(), old.oid, old.mode);
+    file.commit_update(&mut lock, &mut index, false)
+        .expect("split-index commit_update");
+
+    let after = git(root, &["ls-files", "--resolve-undo"]);
+    let after_lines: Vec<&str> = after.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(
+        after_lines.len(),
+        3,
+        "{label}: resolve-undo count after unrelated edit"
+    );
+
+    assert!(
+        !git(root, &["rev-parse", "--shared-index-path"])
+            .trim()
+            .is_empty(),
+        "{label}: index must stay split"
+    );
+    assert_eq!(
+        git(root, &["show", ":in/a"]).trim(),
+        "base",
+        "{label}: staged in/a must match HEAD"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("in/a"))
+            .expect("worktree in/a")
+            .trim_end(),
+        "new",
+        "{label}: worktree in/a unchanged"
+    );
+
+    let main_index = fs::read(repo.index().path()).expect("read .git/index");
+    assert!(
+        main_index.windows(4).any(|w| w == b"REUC"),
+        "{label}: REUC must live on primary index"
+    );
+    let shared = list_sharedindex_paths(repo.git_dir());
+    assert!(!shared.is_empty(), "{label}: shared index file");
+    for path in &shared {
+        let bytes = fs::read(path).expect("read shared");
+        assert!(
+            !bytes.windows(4).any(|w| w == b"REUC"),
+            "{label}: REUC must not move to shared index ({path:?})"
+        );
+    }
 }
 
 #[test]
