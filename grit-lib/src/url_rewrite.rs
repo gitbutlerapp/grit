@@ -1,8 +1,9 @@
 //! URL rewrite helpers for `url.*.insteadOf` / `url.*.pushInsteadOf`.
 //!
 //! Git applies these rewrites when resolving transport URLs. Fetch reads
-//! `insteadOf` rules only, while push prefers `pushInsteadOf` and falls back
-//! to `insteadOf`.
+//! `insteadOf` rules only. Push without an explicit `pushurl` prefers
+//! `pushInsteadOf` and falls back to `insteadOf`; an explicit `pushurl` uses
+//! `insteadOf` only (`pushInsteadOf` is ignored).
 
 use crate::config::ConfigSet;
 
@@ -36,10 +37,17 @@ pub(crate) fn rewrite_fetch_url(config: &ConfigSet, url: &str) -> String {
     rewrite_by_suffix(config, url, ".insteadof").unwrap_or_else(|| url.to_owned())
 }
 
-/// Rewrite a URL for push semantics (`pushInsteadOf` first, then `insteadOf`).
+/// Rewrite a URL for push when the remote has no explicit `pushurl`
+/// (`pushInsteadOf` first, then `insteadOf`).
 #[must_use]
 pub(crate) fn rewrite_push_url(config: &ConfigSet, url: &str) -> String {
     rewrite_by_suffix(config, url, ".pushinsteadof")
         .or_else(|| rewrite_by_suffix(config, url, ".insteadof"))
         .unwrap_or_else(|| url.to_owned())
+}
+
+/// Rewrite a URL for an explicit `pushurl` (`insteadOf` only).
+#[must_use]
+pub(crate) fn rewrite_instead_of_url(config: &ConfigSet, url: &str) -> String {
+    rewrite_fetch_url(config, url)
 }

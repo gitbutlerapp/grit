@@ -29,7 +29,7 @@ A remote is another copy of the repository that you fetch from and push to, usua
 
 `grit remote set-head` updates or deletes the `refs/remotes/<name>/HEAD` symref. `--auto` queries the remote default branch and points HEAD at `refs/remotes/<name>/<branch>` when that tracking ref exists locally. A branch argument sets HEAD to that branch. `--delete` removes the symref. `--dry-run` reports the change without updating refs.
 
-`-v` / `--verbose` lists fetch and push URLs on separate lines (`name url (fetch)` and `name url (push)`), like `git remote -v`. With `--json`, each remote also includes `fetch_url` and `push_url` after `url.*.insteadOf` / `pushInsteadOf` rewrites, plus `refspecs`.
+`-v` / `--verbose` lists fetch and push URLs on separate lines (`name url (fetch)` and `name url (push)`), like `git remote -v`. With `--json`, each remote also includes `fetch_url` and `push_url` after config rewrites (`pushInsteadOf` applies only when no `pushurl` is set), plus `refspecs`.
 
 `grit remote set-url` changes the fetch URL (`remote.<name>.url`) or, with `--push`, replaces every `remote.<name>.pushurl` with a single new push URL. It fails when the remote is not configured. `--dry-run` reports the change without writing config.
 

@@ -190,9 +190,88 @@ fn configured_remotes_effective_push_without_fetch_url() {
     assert_eq!(configured.push_urls, vec!["short:org/push.git".to_owned()]);
     assert_eq!(
         configured.effective_push_url.as_deref(),
-        Some("ssh://push.example/org/push.git")
+        Some("short:org/push.git"),
+    );
+    assert_eq!(
+        git(tmp.path(), &["remote", "get-url", "--push", "origin"]).trim(),
+        "short:org/push.git"
+    );
+    let git_verbose = git(tmp.path(), &["remote", "-v"]).trim().to_owned();
+    assert_eq!(git_verbose, "origin\tshort:org/push.git (push)");
+    assert_eq!(
+        configured.effective_push_urls,
+        vec!["short:org/push.git".to_owned()]
     );
     assert!(configured.effective_fetch_url.is_none());
+}
+
+#[test]
+fn explicit_pushurl_push_insteadof_matches_git() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    init_repo(tmp.path());
+    git(
+        tmp.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://source.example.invalid/project.git",
+        ],
+    );
+    git(
+        tmp.path(),
+        &[
+            "config",
+            "url.https://rewritten.example.invalid/.pushInsteadOf",
+            "https://source.example.invalid/",
+        ],
+    );
+    git(
+        tmp.path(),
+        &[
+            "config",
+            "remote.origin.pushurl",
+            "https://source.example.invalid/explicit.git",
+        ],
+    );
+
+    let expected = git(tmp.path(), &["remote", "get-url", "--push", "origin"])
+        .trim()
+        .to_owned();
+    assert_eq!(expected, "https://source.example.invalid/explicit.git");
+
+    let repo = open(tmp.path());
+    let remote =
+        grit_lib::remote::Remote::from_config(&repo.config().snapshot().expect("config"), "origin")
+            .unwrap();
+    assert_eq!(remote.push_url().to_url_string(), expected);
+    assert_eq!(
+        remote.fetch_url().to_url_string(),
+        "https://source.example.invalid/project.git"
+    );
+
+    let configured = repo
+        .remotes()
+        .configured()
+        .expect("configured")
+        .into_iter()
+        .find(|r| r.name == "origin")
+        .expect("origin");
+    assert_eq!(
+        configured.effective_push_url.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(configured.effective_push_urls, vec![expected.clone()]);
+    assert_eq!(
+        configured.effective_fetch_url.as_deref(),
+        Some("https://source.example.invalid/project.git")
+    );
+    assert_eq!(
+        git(tmp.path(), &["remote", "-v"]).trim(),
+        format!(
+            "origin\thttps://source.example.invalid/project.git (fetch)\norigin\t{expected} (push)"
+        )
+    );
 }
 
 #[test]
