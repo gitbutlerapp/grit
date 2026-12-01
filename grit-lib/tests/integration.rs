@@ -2109,6 +2109,8 @@ mod status_unreadable_tracked_file_2107;
 #[cfg(feature = "full-tests")]
 #[path = "structured_diff_git_compat.rs"]
 mod structured_diff_git_compat;
+#[path = "structured_diff_invalid_utf8_git_compat.rs"]
+mod structured_diff_invalid_utf8_git_compat;
 #[path = "submodule_gitdir_sweep.rs"]
 mod submodule_gitdir_sweep;
 #[cfg(feature = "full-tests")]

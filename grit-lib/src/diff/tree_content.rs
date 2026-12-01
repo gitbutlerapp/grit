@@ -217,11 +217,11 @@ pub(crate) fn tree_diff_stat_parallel(
             let stat = if binary {
                 None
             } else {
-                Some(line_stat_for_options(
-                    &crate::diff::structured::side_text_for_diff(&old_bytes),
-                    &crate::diff::structured::side_text_for_diff(&new_bytes),
-                    &line_diff_opts,
-                ))
+                Some({
+                    let (old_text, new_text) =
+                        crate::diff::structured::side_texts_for_diff(&old_bytes, &new_bytes);
+                    line_stat_for_options(&old_text, &new_text, &line_diff_opts)
+                })
             };
             Ok((entry.clone(), binary, stat, old_size, new_size))
         },

@@ -635,10 +635,15 @@ pub(crate) fn file_diff_from_tree_structured(
     let mut structured = t.structured;
     if !t.binary && !structured.hunks.is_empty() {
         if let Ok(Some(matcher)) = funcname_attrs.matcher_arc_for_path(repo, config, &path) {
-            if let Ok((old_bytes, _)) = super::tree_content::load_old_side(repo.odb(), e) {
+            if let (Ok((old_bytes, _)), Ok((new_bytes, _))) = (
+                super::tree_content::load_old_side(repo.odb(), e),
+                super::tree_content::load_new_side(repo.odb(), e),
+            ) {
+                let (old_text, _) =
+                    crate::diff::structured::side_texts_for_diff(&old_bytes, &new_bytes);
                 crate::diff::structured::apply_patch_funcname_to_hunks(
                     &mut structured.hunks,
-                    &crate::diff::structured::side_text_for_diff(&old_bytes),
+                    &old_text,
                     Some(&matcher),
                 );
             }
@@ -743,9 +748,11 @@ fn build_file_diff(
     let mut structured = fc.structured(diff_options.clone());
     if !fc.binary && !structured.hunks.is_empty() {
         if let Ok(Some(matcher)) = funcname_attrs.matcher_arc_for_path(repo, config, &fc.path) {
+            let (old_text, _) =
+                crate::diff::structured::side_texts_for_diff(&fc.old_bytes, &fc.new_bytes);
             crate::diff::structured::apply_patch_funcname_to_hunks(
                 &mut structured.hunks,
-                &crate::diff::structured::side_text_for_diff(&fc.old_bytes),
+                &old_text,
                 Some(&matcher),
             );
         }

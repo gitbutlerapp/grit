@@ -100,8 +100,10 @@ fn worktree_file_index_blob_differ(
     if merge_file::is_binary(&wt_bytes) || merge_file::is_binary(&index_raw) {
         return Ok(wt_bytes != index_raw);
     }
-    let wt_s = String::from_utf8_lossy(&wt_bytes);
-    let idx_s = String::from_utf8_lossy(&index_raw);
+    if !opts.whitespace.is_active() {
+        return Ok(wt_bytes != index_raw);
+    }
+    let (idx_s, wt_s) = crate::diff::structured::text_bytes_for_diff_paired(&index_raw, &wt_bytes);
     Ok(text_sides_differ(&idx_s, &wt_s, opts))
 }
 
@@ -156,8 +158,10 @@ fn blob_bytes_differ(
     if merge_file::is_binary(&old_raw) || merge_file::is_binary(&new_raw) {
         return Ok(old_raw != new_raw);
     }
-    let old_s = String::from_utf8_lossy(&old_raw);
-    let new_s = String::from_utf8_lossy(&new_raw);
+    if !opts.whitespace.is_active() {
+        return Ok(true);
+    }
+    let (old_s, new_s) = crate::diff::structured::text_bytes_for_diff_paired(&old_raw, &new_raw);
     Ok(text_sides_differ(&old_s, &new_s, opts))
 }
 

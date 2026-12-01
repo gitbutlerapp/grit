@@ -168,20 +168,43 @@ impl<'a> TextLines<'a> {
     }
 }
 
-/// Decode blob bytes for text diffing and patch-ID hashing (borrow when valid UTF-8).
+/// Whether a blob diff must use Latin-1 identity on both sides (Git byte-oriented patch path).
+#[must_use]
+pub(crate) fn byte_oriented_blob_diff(old: &[u8], new: &[u8]) -> bool {
+    !crate::commit_encoding::is_strict_utf8(old) || !crate::commit_encoding::is_strict_utf8(new)
+}
+
+/// Decode one blob for diffing when the paired side is unknown (valid UTF-8 borrowed).
 pub(crate) fn text_bytes_for_diff(data: &[u8]) -> Cow<'_, str> {
     if data.is_empty() {
         return Cow::Borrowed("");
     }
     match std::str::from_utf8(data) {
         Ok(text) => Cow::Borrowed(text),
-        Err(_) => Cow::Owned(String::from_utf8_lossy(data).into_owned()),
+        Err(_) => Cow::Owned(crate::commit_encoding::decode_latin1(data)),
     }
 }
 
-/// Decode side bytes as UTF-8 when valid to avoid an extra allocation on the hot path.
-pub(crate) fn side_text_for_diff(side: &SideBytes) -> Cow<'_, str> {
-    text_bytes_for_diff(&side.data)
+/// Decode both blob sides for line diffing, matching `write_patch_unified_body_from_bytes`.
+#[must_use]
+pub(crate) fn text_bytes_for_diff_paired(old: &[u8], new: &[u8]) -> (String, String) {
+    if byte_oriented_blob_diff(old, new) {
+        (
+            crate::commit_encoding::decode_latin1(old),
+            crate::commit_encoding::decode_latin1(new),
+        )
+    } else {
+        (
+            text_bytes_for_diff(old).into_owned(),
+            text_bytes_for_diff(new).into_owned(),
+        )
+    }
+}
+
+/// Decode paired sides for structured diffs and line stats.
+#[must_use]
+pub(crate) fn side_texts_for_diff(old: &SideBytes, new: &SideBytes) -> (String, String) {
+    text_bytes_for_diff_paired(&old.data, &new.data)
 }
 
 /// Like [`structured_text_diff`] but accepts borrowed text when sides are valid UTF-8.
@@ -334,6 +357,50 @@ fn segments_render_as(segments: &[StructuredSegment], text: &str) -> bool {
     rest.is_empty()
 }
 
+/// Line bodies for JSON/human display: UTF-8 lossy per line (preserves `\r` inside lines).
+fn lossy_line_bodies_from_bytes(data: &[u8]) -> Vec<String> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in data.iter().enumerate() {
+        if b == b'\n' {
+            lines.push(String::from_utf8_lossy(&data[start..i]).into_owned());
+            start = i + 1;
+        }
+    }
+    if start < data.len() {
+        lines.push(String::from_utf8_lossy(&data[start..]).into_owned());
+    }
+    lines
+}
+
+/// After a Latin-1 line diff, replace hunk text with per-line lossy UTF-8 for display.
+fn rewrite_hunk_lines_to_lossy(hunks: &mut [StructuredHunk], old: &[u8], new: &[u8]) {
+    let old_lines = lossy_line_bodies_from_bytes(old);
+    let new_lines = lossy_line_bodies_from_bytes(new);
+    for hunk in hunks {
+        for line in &mut hunk.lines {
+            let display = match line.kind {
+                StructuredLineKind::Del | StructuredLineKind::Context => {
+                    line.old.and_then(|n| old_lines.get(n.saturating_sub(1)))
+                }
+                StructuredLineKind::Add => {
+                    line.new.and_then(|n| new_lines.get(n.saturating_sub(1)))
+                }
+            };
+            let Some(text) = display else {
+                continue;
+            };
+            line.segments = vec![StructuredSegment {
+                text: text.clone(),
+                emphasis: false,
+            }];
+        }
+    }
+}
+
 /// Build a structured file diff including mode metadata from a tree diff entry.
 #[must_use]
 pub fn structured_file_diff(
@@ -345,9 +412,27 @@ pub fn structured_file_diff(
 ) -> StructuredFileDiff {
     let old_mode = old_mode.octal_if_present();
     let new_mode = new_mode.octal_if_present();
-    let old_text = side_text_for_diff(old);
-    let new_text = side_text_for_diff(new);
-    let hunks = structured_text_diff_cow(old_text, new_text, options).hunks;
+    let (old_text, new_text) = side_texts_for_diff(old, new);
+    let word_level = options.word_level_inline;
+    let function_context = options.function_context;
+    let mut hunks =
+        structured_text_diff_cow(Cow::Borrowed(&old_text), Cow::Borrowed(&new_text), options).hunks;
+    let lossy_sides = old.encoding_lossy || new.encoding_lossy;
+    if lossy_sides {
+        rewrite_hunk_lines_to_lossy(&mut hunks, &old.data, &new.data);
+        if word_level {
+            let old_lossy = String::from_utf8_lossy(&old.data);
+            let new_lossy = String::from_utf8_lossy(&new.data);
+            apply_word_level_inline(&mut hunks, &old_lossy, &new_lossy);
+        }
+        if function_context {
+            let old_lossy = String::from_utf8_lossy(&old.data);
+            let old_bodies = old_line_bodies_for_context(&old_lossy);
+            for hunk in &mut hunks {
+                hunk.context = enclosing_function_context(&old_bodies, hunk.old_start, None);
+            }
+        }
+    }
     StructuredFileDiff {
         old_mode,
         new_mode,
@@ -880,5 +965,83 @@ mod tests {
             DiffOptions::default(),
         );
         assert!(f.hunks.is_empty());
+    }
+
+    #[test]
+    fn invalid_utf8_byte_edit_yields_one_hunk_with_lossy_segments() {
+        let replacement = "\u{FFFD}";
+        let old = SideBytes::from_bytes(vec![0xfe, b'\n']);
+        let new = SideBytes::from_bytes(vec![0xff, b'\n']);
+        let f = structured_file_diff(
+            FileMode::REGULAR,
+            FileMode::REGULAR,
+            &old,
+            &new,
+            DiffOptions::default(),
+        );
+        assert!(f.old_encoding_lossy);
+        assert!(f.new_encoding_lossy);
+        assert_eq!(f.hunks.len(), 1);
+        let del = f.hunks[0]
+            .lines
+            .iter()
+            .find(|l| l.kind == StructuredLineKind::Del)
+            .expect("deleted line");
+        let add = f.hunks[0]
+            .lines
+            .iter()
+            .find(|l| l.kind == StructuredLineKind::Add)
+            .expect("added line");
+        assert_eq!(del.segments[0].text, replacement);
+        assert_eq!(add.segments[0].text, replacement);
+    }
+
+    #[test]
+    fn byte_oriented_diff_decodes_utf8_context_as_latin1_on_both_sides() {
+        let old = SideBytes::from_bytes(b"\xc3\xa9\nold\n".to_vec());
+        let new = SideBytes::from_bytes(b"\xc3\xa9\n\xff\n".to_vec());
+        assert!(!old.encoding_lossy);
+        assert!(new.encoding_lossy);
+        let f = structured_file_diff(
+            FileMode::REGULAR,
+            FileMode::REGULAR,
+            &old,
+            &new,
+            DiffOptions::default(),
+        );
+        let stats = crate::diff::LineStat::from_hunks(&f.hunks);
+        assert_eq!(
+            stats,
+            crate::diff::LineStat {
+                insertions: 1,
+                deletions: 1,
+            }
+        );
+        assert_eq!(f.hunks.len(), 1);
+    }
+
+    #[test]
+    fn invalid_utf8_within_line_yields_hunk_and_line_stat() {
+        let replacement = "\u{FFFD}";
+        let old = SideBytes::from_bytes(b"old \xff\n".to_vec());
+        let new = SideBytes::from_bytes(b"old \xfe\n".to_vec());
+        let options = DiffOptions::default();
+        let f = structured_file_diff(FileMode::REGULAR, FileMode::REGULAR, &old, &new, options);
+        assert_eq!(f.hunks.len(), 1);
+        let del = f.hunks[0]
+            .lines
+            .iter()
+            .find(|l| l.kind == StructuredLineKind::Del)
+            .expect("del");
+        let add = f.hunks[0]
+            .lines
+            .iter()
+            .find(|l| l.kind == StructuredLineKind::Add)
+            .expect("add");
+        assert_eq!(del.segments[0].text, format!("old {replacement}"));
+        assert_eq!(add.segments[0].text, format!("old {replacement}"));
+        let stats = crate::diff::LineStat::from_hunks(&f.hunks);
+        assert_eq!(stats.deletions, 1);
+        assert_eq!(stats.insertions, 1);
     }
 }

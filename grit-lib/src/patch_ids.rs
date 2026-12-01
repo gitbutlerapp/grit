@@ -19,7 +19,7 @@
 //! [`crate::diff::structured`] text diffs so context lines stay aligned with `git diff`.
 
 use crate::diff::{
-    diff_trees_with_renames, gitlink_line, structured::text_bytes_for_diff, unified_diff,
+    diff_trees_with_renames, gitlink_line, structured::text_bytes_for_diff_paired, unified_diff,
     unified_hunk_body_for_diff_options, zero_oid, DiffEntry, DiffLabel, DiffOptions, DiffStatus,
     UnifiedDiffOptions,
 };
@@ -744,8 +744,7 @@ fn patch_id_append_git_show_entry(odb: &Odb, entry: &DiffEntry, out: &mut Vec<u8
         return Ok(());
     }
 
-    let old_str = text_bytes_for_diff(&old_bytes);
-    let new_str = text_bytes_for_diff(&new_bytes);
+    let (old_str, new_str) = text_bytes_for_diff_paired(&old_bytes, &new_bytes);
     let old_path = if old_mode == 0 {
         "/dev/null".to_owned()
     } else {
@@ -845,8 +844,7 @@ fn patch_id_hash_file_entry_into_ctx(
         ctx.update(a.as_bytes());
         ctx.update(b.as_bytes());
     } else {
-        let old_str = text_bytes_for_diff(&old_bytes);
-        let new_str = text_bytes_for_diff(&new_bytes);
+        let (old_str, new_str) = text_bytes_for_diff_paired(&old_bytes, &new_bytes);
 
         if old_mode == 0 {
             patch_id_add_string(ctx, b"---/dev/null");
@@ -863,7 +861,9 @@ fn patch_id_hash_file_entry_into_ctx(
             ctx.update(&new_path_buf[..len2]);
         }
 
-        patch_id_hash_text_hunks(ctx, old_str.as_ref(), new_str.as_ref());
+        let byte_oriented = !crate::commit_encoding::is_strict_utf8(&old_bytes)
+            || !crate::commit_encoding::is_strict_utf8(&new_bytes);
+        patch_id_hash_text_hunks(ctx, old_str.as_ref(), new_str.as_ref(), byte_oriented);
     }
     Ok(())
 }
@@ -913,13 +913,14 @@ fn patch_id_hash_rename_entry_into_ctx(
             ctx.update(a.as_bytes());
             ctx.update(b.as_bytes());
         } else {
-            let old_str = text_bytes_for_diff(&old_bytes);
-            let new_str = text_bytes_for_diff(&new_bytes);
+            let (old_str, new_str) = text_bytes_for_diff_paired(&old_bytes, &new_bytes);
             patch_id_add_string(ctx, b"---a/");
             ctx.update(&old_path_buf[..len1]);
             patch_id_add_string(ctx, b"+++b/");
             ctx.update(&new_path_buf[..len2]);
-            patch_id_hash_text_hunks(ctx, old_str.as_ref(), new_str.as_ref());
+            let byte_oriented = !crate::commit_encoding::is_strict_utf8(&old_bytes)
+                || !crate::commit_encoding::is_strict_utf8(&new_bytes);
+            patch_id_hash_text_hunks(ctx, old_str.as_ref(), new_str.as_ref(), byte_oriented);
         }
     }
 
@@ -931,11 +932,32 @@ fn patch_id_hash_rename_entry_into_ctx(
 ///
 /// Slidable insertions and deletions have several equally short placements;
 /// the ID only matches Git's when the hunk lines come out in Git's order.
-fn patch_id_hash_text_hunks(ctx: &mut ChecksumHasher, old_str: &str, new_str: &str) {
+fn patch_id_hash_text_hunks(
+    ctx: &mut ChecksumHasher,
+    old_str: &str,
+    new_str: &str,
+    byte_oriented: bool,
+) {
     let body = unified_hunk_body_for_diff_options(old_str, new_str, &DiffOptions::default());
-    for line in body.split_inclusive('\n') {
-        if matches!(line.as_bytes().first(), Some(b' ' | b'-' | b'+')) {
-            hash_without_whitespace(ctx, line.as_bytes());
+    let body_bytes: Vec<u8> = if byte_oriented {
+        crate::commit_encoding::encode_latin1_lossy(&body)
+    } else {
+        body.into_bytes()
+    };
+    let mut line_start = 0usize;
+    for (idx, &b) in body_bytes.iter().enumerate() {
+        if b == b'\n' {
+            let line = &body_bytes[line_start..idx + 1];
+            if matches!(line.first(), Some(b' ' | b'-' | b'+')) {
+                hash_without_whitespace(ctx, line);
+            }
+            line_start = idx + 1;
+        }
+    }
+    if line_start < body_bytes.len() {
+        let line = &body_bytes[line_start..];
+        if matches!(line.first(), Some(b' ' | b'-' | b'+')) {
+            hash_without_whitespace(ctx, line);
         }
     }
 }
@@ -1025,7 +1047,7 @@ mod tests {
         ] {
             for algo in [HashAlgo::Sha1, HashAlgo::Sha256] {
                 let mut ctx = ChecksumHasher::new(algo);
-                patch_id_hash_text_hunks(&mut ctx, &old, &new);
+                patch_id_hash_text_hunks(&mut ctx, &old, &new, false);
                 assert_eq!(ctx.finalize(), algo.checksum_digest(expected));
             }
         }
@@ -1038,7 +1060,7 @@ mod tests {
             .replacen("8\n", "first\n", 1)
             .replace("12\n", "second\n");
         let mut ctx = ChecksumHasher::new(HashAlgo::Sha1);
-        patch_id_hash_text_hunks(&mut ctx, &old, &new);
+        patch_id_hash_text_hunks(&mut ctx, &old, &new, false);
         assert_eq!(
             ctx.finalize(),
             HashAlgo::Sha1.checksum_digest(b"567-8+first91011-12+second131415")
@@ -1052,6 +1074,7 @@ mod tests {
             &mut ctx,
             "a\nb\n\n#t\nfn e\nx\ny\n",
             "a\nb\n\n#t\nfn c\n#t\nfn e\nx\ny\n",
+            false,
         );
         assert_eq!(
             ctx.finalize(),
@@ -1066,6 +1089,7 @@ mod tests {
             &mut ctx,
             "{\n  \"a\": 1\n}\n",
             "{\n  \"a\": 2\n}\n{\n  \"b\": 2\n}",
+            false,
         );
         assert_eq!(
             ctx.finalize(),

@@ -135,10 +135,10 @@ impl FileChange {
         if self.binary {
             return None;
         }
+        let (old_text, new_text) =
+            crate::diff::structured::side_texts_for_diff(&self.old_bytes, &self.new_bytes);
         Some(super::detail::line_stat_for_options(
-            &crate::diff::structured::side_text_for_diff(&self.old_bytes),
-            &crate::diff::structured::side_text_for_diff(&self.new_bytes),
-            options,
+            &old_text, &new_text, options,
         ))
     }
 }
@@ -1028,11 +1028,11 @@ mod tests {
         assert!(!changes[0].binary);
         assert!(changes[0].old_bytes.encoding_lossy);
         let options = DiffOptions::default();
-        let expected = super::super::detail::line_stat_for_options(
-            &changes[0].old_bytes.text(),
-            &changes[0].new_bytes.text(),
-            &options,
+        let (old_side, new_side) = super::super::structured::side_texts_for_diff(
+            &changes[0].old_bytes,
+            &changes[0].new_bytes,
         );
+        let expected = super::super::detail::line_stat_for_options(&old_side, &new_side, &options);
         assert_eq!(changes[0].line_stat(&options), Some(expected));
         assert_eq!(
             expected,
