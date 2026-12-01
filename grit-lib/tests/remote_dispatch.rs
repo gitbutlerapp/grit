@@ -319,7 +319,7 @@ fn remote_url_parsing_and_config() {
     let mut cfg = ConfigSet::new();
     cfg.add_command_override("url.https://example.com/.insteadOf", "ex:")
         .unwrap();
-    cfg.add_command_override("url.https://push.example/.pushInsteadOf", "push:")
+    cfg.add_command_override("url.https://push.example/.insteadOf", "push:")
         .unwrap();
     cfg.add_command_override("remote.origin.url", "ex:org/repo.git")
         .unwrap();

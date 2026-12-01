@@ -148,6 +148,64 @@ fn remote_verbose_human_shows_effective_push_url() {
 }
 
 #[test]
+fn remote_verbose_explicit_pushurl_ignores_push_insteadof() {
+    let tmp = tempfile::tempdir().unwrap();
+    init_repo(tmp.path());
+    git(
+        tmp.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://source.example.invalid/project.git",
+        ],
+    );
+    git(
+        tmp.path(),
+        &[
+            "config",
+            "url.https://rewritten.example.invalid/.pushInsteadOf",
+            "https://source.example.invalid/",
+        ],
+    );
+    git(
+        tmp.path(),
+        &[
+            "config",
+            "remote.origin.pushurl",
+            "https://source.example.invalid/explicit.git",
+        ],
+    );
+
+    let git_v = git(tmp.path(), &["remote", "-v"]);
+    let out = grit(tmp.path(), &["remote", "-v"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let grit_v = String::from_utf8(out.stdout).unwrap();
+    let normalize = |s: &str| {
+        s.lines()
+            .map(|l| l.replace('\t', " "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(normalize(&grit_v), normalize(&git_v));
+
+    let json_out = grit(tmp.path(), &["remote", "-v", "--json"]);
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        json["remotes"][0]["push_url"],
+        "https://source.example.invalid/explicit.git"
+    );
+    assert_eq!(
+        json["remotes"][0]["fetch_url"],
+        "https://source.example.invalid/project.git"
+    );
+}
+
+#[test]
 fn remote_verbose_human_matches_git_layout() {
     let tmp = tempfile::tempdir().unwrap();
     init_repo(tmp.path());

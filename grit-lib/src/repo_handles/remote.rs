@@ -1023,9 +1023,10 @@ pub struct ConfiguredRemote {
     pub fetch_refspecs: Vec<String>,
     /// Fetch URL after `url.*.insteadOf`, when [`Self::url`] is set.
     pub effective_fetch_url: Option<String>,
-    /// Push URL after `pushInsteadOf` / `insteadOf`; equals [`Self::effective_fetch_url`] when no push URL is configured.
+    /// Push URL after config rewrites (`insteadOf` only when `pushurl` is set;
+    /// otherwise `pushInsteadOf` then `insteadOf`); equals [`Self::effective_fetch_url`] when no push URL is configured.
     pub effective_push_url: Option<String>,
-    /// Each [`Self::push_urls`] entry after `pushInsteadOf` / `insteadOf` (empty when there are no push URLs).
+    /// Each [`Self::push_urls`] entry after `insteadOf` only (empty when there are no push URLs).
     pub effective_push_urls: Vec<String>,
 }
 
@@ -1040,22 +1041,26 @@ fn configured_remote_from_config(config: &ConfigSet, name: String) -> Configured
         .collect();
     let effective_push_urls: Vec<String> = push_urls
         .iter()
-        .map(|raw| url_rewrite::rewrite_push_url(config, raw.as_str()))
+        .map(|raw| url_rewrite::rewrite_instead_of_url(config, raw.as_str()))
         .collect();
+    let explicit_pushurl = config
+        .value(&format!("remote.{name}.pushurl"))
+        .filter(|u| !u.trim().is_empty());
     let (effective_fetch_url, effective_push_url) = match url.as_deref().filter(|u| !u.is_empty()) {
         Some(raw) => {
             let effective_fetch_url = url_rewrite::rewrite_fetch_url(config, raw);
-            let push_source = config
-                .value(&format!("remote.{name}.pushurl"))
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| raw.to_owned());
-            let effective_push_url = url_rewrite::rewrite_push_url(config, push_source.as_str());
+            let push_source = explicit_pushurl.clone().unwrap_or_else(|| raw.to_owned());
+            let effective_push_url = if explicit_pushurl.is_some() {
+                url_rewrite::rewrite_instead_of_url(config, push_source.as_str())
+            } else {
+                url_rewrite::rewrite_push_url(config, push_source.as_str())
+            };
             (Some(effective_fetch_url), Some(effective_push_url))
         }
         None => {
             let effective_push_url = push_urls
                 .first()
-                .map(|raw| url_rewrite::rewrite_push_url(config, raw.as_str()));
+                .map(|raw| url_rewrite::rewrite_instead_of_url(config, raw.as_str()));
             (None, effective_push_url)
         }
     };

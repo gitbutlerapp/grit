@@ -16,7 +16,7 @@ Network operations in grit-lib center on `Remote`: a typed URL (`RemoteUrl`), co
 
 When you already hold the transport — a repository path on this machine, an open [`Connection`](rustdoc:grit_lib::remote::transport::Connection), or a smart-HTTP URL with your own [`HttpClient`](rustdoc:grit_lib::remote::transport::http::HttpClient) — fetch and push through [`RepositoryRemotes::fetch_from`](rustdoc:grit_lib::repo_handles::RepositoryRemotes::fetch_from) and [`RepositoryRemotes::push_to`](rustdoc:grit_lib::repo_handles::RepositoryRemotes::push_to) with a [`TransferEndpoint`](rustdoc:grit_lib::remote::transfer::TransferEndpoint). They run the same engines as `fetch` and `push` (refspecs, tags, prune, shallow, the same outcomes) but skip URL resolution and the client-side `pre-push` hook.
 
-Parse a literal URL with [`RemoteUrl::try_from`](rustdoc:grit_lib::remote::RemoteUrl). Load `remote.<name>.url`, optional `pushurl`, and `fetch` refspecs (default `+refs/heads/*:refs/remotes/<name>/*`) via [`Remote::from_config`](rustdoc:grit_lib::remote::Remote). Config applies `url.*.insteadOf` and `url.*.pushInsteadOf` rewrite rules the same way Git does.
+Parse a literal URL with [`RemoteUrl::try_from`](rustdoc:grit_lib::remote::RemoteUrl). Load `remote.<name>.url`, optional `pushurl`, and `fetch` refspecs (default `+refs/heads/*:refs/remotes/<name>/*`) via [`Remote::from_config`](rustdoc:grit_lib::remote::Remote). Config applies `url.*.insteadOf` and `url.*.pushInsteadOf` rewrite rules the same way Git does; `pushInsteadOf` does not apply when `pushurl` is set (only `insteadOf` rewrites the explicit push URL).
 
 Local paths resolve through [`resolve_local_remote_git_dir`](rustdoc:grit_lib::remote::transport_path::resolve_local_remote_git_dir) from the repository root, not the process cwd.
 
@@ -26,7 +26,7 @@ To turn a user's repository argument (a configured name, a URL, an scp-style `ho
 
 ## Managing remotes
 
-[`repo.remotes().configured()`](rustdoc:grit_lib::repo_handles::RepositoryRemotes::configured) lists every remote with a `remote.<name>.*` section, sorted by name, the same set `git remote` prints. Each [`ConfiguredRemote`](rustdoc:grit_lib::repo_handles::ConfiguredRemote) carries its URL, or `None` when the section has no URL, plus raw `push_urls`, `fetch_refspecs`, and effective fetch/push URLs after `url.*.insteadOf` / `pushInsteadOf`. [`list()`](rustdoc:grit_lib::repo_handles::RepositoryRemotes::list) returns only the names that have a URL.
+[`repo.remotes().configured()`](rustdoc:grit_lib::repo_handles::RepositoryRemotes::configured) lists every remote with a `remote.<name>.*` section, sorted by name, the same set `git remote` prints. Each [`ConfiguredRemote`](rustdoc:grit_lib::repo_handles::ConfiguredRemote) carries its URL, or `None` when the section has no URL, plus raw `push_urls`, `fetch_refspecs`, and effective fetch/push URLs after config rewrites (explicit `pushurl` values use `insteadOf` only). [`list()`](rustdoc:grit_lib::repo_handles::RepositoryRemotes::list) returns only the names that have a URL.
 
 [`repo.remotes().add(name, url)`](rustdoc:grit_lib::repo_handles::RepositoryRemotes::add) writes `remote.<name>.url` and the default fetch refspec to the shared repository config (also from a linked worktree), then reloads the repository's config. Like `git remote add`, it refuses an existing remote (`RemoteError::RemoteExists`) and a name whose tracking refs `refs/remotes/<name>/…` would be invalid (`RemoteError::InvalidRemoteName`), and it stores the URL as given.
 
