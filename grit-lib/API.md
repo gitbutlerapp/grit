@@ -302,9 +302,9 @@ Top-level modules match `grep -E '^pub mod grit_lib::[a-z_0-9]+$' grit-lib/publi
 | `command_runner` | 506 | 59 | 1 | 0 | 1 |
 | `commit` | 307 | 81 | 3 | 0 | 2 |
 | `commits` | 273 | 63 | 0 | 0 | 0 |
-| `config` | 1,032 | 785 | 0 | 0 | 0 |
+| `config` | 1,032 | 787 | 0 | 0 | 0 |
 | `diagnostics` | 131 | 17 | 0 | 0 | 0 |
-| `diff` | 2,414 | 179 | 26 | 5 | 4 |
+| `diff` | 2,414 | 180 | 26 | 5 | 4 |
 | `divergence` | 243 | 5 | 0 | 0 | 0 |
 | `error` | 1,500 | 388 | 0 | 0 | 0 |
 | `gitbutler` | 66 | 4 | 0 | 1 | 0 |
@@ -321,19 +321,19 @@ Top-level modules match `grep -E '^pub mod grit_lib::[a-z_0-9]+$' grit-lib/publi
 | `ownership_check` | 79 | 5 | 0 | 0 | 0 |
 | `parallel` | 133 | 34 | 1 | 0 | 0 |
 | `path_validate` | 122 | 8 | 0 | 0 | 0 |
-| `porcelain` | 2,931 | 304 | 5 | 2 | 2 |
+| `porcelain` | 2,931 | 305 | 5 | 2 | 2 |
 | `prelude` | 1,172 | 9 | 0 | 0 | 0 |
-| `progress` | 256 | 540 | 0 | 0 | 3 |
+| `progress` | 256 | 541 | 0 | 0 | 3 |
 | `refs` | 2,253 | 327 | 8 | 5 | 3 |
 | `remote` | 2,669 | 228 | 1 | 1 | 0 |
-| `repo` | 448 | 860 | 11 | 2 | 2 |
+| `repo` | 448 | 861 | 11 | 2 | 2 |
 | `repo_handles` | 847 | 55 | 3 | 0 | 3 |
 | `revwalk` | 3,159 | 211 | 2 | 2 | 2 |
 | `stash` | 349 | 29 | 3 | 3 | 0 |
 | `state` | 142 | 52 | 0 | 0 | 0 |
 | `status` | 353 | 6 | 1 | 0 | 1 |
 | `tree_sha256` | 288 | 12 | 2 | 2 | 0 |
-| `worktree` | 1,239 | 128 | 12 | 10 | 3 |
+| `worktree` | 1,239 | 129 | 12 | 10 | 3 |
 
 ### `Repository` handle accessors
 
@@ -341,13 +341,13 @@ Listed accessors are `Repository::<name>(&self) -> …` entries in `public-api.t
 
 | Accessor | Return type | Lines | External `.accessor()` files |
 | --- | --- | ---: | ---: |
-| `branches` | `grit_lib::repo_handles::Branches<'_>` | 32 | 28 |
+| `branches` | `grit_lib::repo_handles::Branches<'_>` | 32 | 29 |
 | `bundles` | `grit_lib::repo_handles::RepositoryBundles<'_>` | 29 | 16 |
 | `checkout` | `grit_lib::repo_handles::Checkout<'_>` | 32 | 98 |
 | `commits` | `grit_lib::commits::Commits<'_>` | 25 | 134 |
 | `config` | `grit_lib::config::Config<'_>` | 554 | 98 |
 | `diagnostics` | `grit_lib::diagnostics::DiagnosticsHandle` | 21 | 1 |
-| `diff` | `grit_lib::diff::Diff<'_>` | 526 | 93 |
+| `diff` | `grit_lib::diff::Diff<'_>` | 526 | 94 |
 | `history` | `grit_lib::revwalk::history::History<'_>` | 213 | 40 |
 | `hooks` | `grit_lib::repo_handles::RepositoryHooks<'_>` | 28 | 10 |
 | `index` | `grit_lib::index::IndexFile<'_>` | 41 | 202 |
@@ -356,12 +356,12 @@ Listed accessors are `Repository::<name>(&self) -> …` entries in `public-api.t
 | `notes` | `grit_lib::repo_handles::RepositoryNotes<'_>` | 33 | 14 |
 | `objects` | `grit_lib::objects::Objects<'_>` | 29 | 31 |
 | `operation` | `grit_lib::operation::Operations<'_>` | 23 | 12 |
-| `references` | `grit_lib::refs::References<'_>` | 36 | 235 |
+| `references` | `grit_lib::refs::References<'_>` | 36 | 236 |
 | `reflogs` | `grit_lib::repo_handles::RepositoryReflogs<'_>` | 24 | 21 |
 | `remotes` | `grit_lib::repo_handles::RepositoryRemotes<'_>` | 44 | 90 |
 | `revwalk` | `grit_lib::revwalk::handle::RevWalk<'_>` | 164 | 157 |
 | `stash` | `grit_lib::repo_handles::RepositoryStash<'_>` | 34 | 28 |
-| `status` | `grit_lib::status::Status<'_>` | 99 | 345 |
+| `status` | `grit_lib::status::Status<'_>` | 99 | 346 |
 | `tags` | `grit_lib::repo_handles::Tags<'_>` | 23 | 18 |
 | `workspace_snapshot` | `grit_lib::repo_handles::RepositoryWorkspaceSnapshot<'_>` | 21 | 0 |
 | `worktrees` | `grit_lib::repo_handles::RepositoryWorktrees<'_>` | 30 | 27 |
