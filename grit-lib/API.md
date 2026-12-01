@@ -356,7 +356,7 @@ Listed accessors are `Repository::<name>(&self) -> …` entries in `public-api.t
 | `notes` | `grit_lib::repo_handles::RepositoryNotes<'_>` | 33 | 14 |
 | `objects` | `grit_lib::objects::Objects<'_>` | 29 | 31 |
 | `operation` | `grit_lib::operation::Operations<'_>` | 23 | 12 |
-| `references` | `grit_lib::refs::References<'_>` | 36 | 236 |
+| `references` | `grit_lib::refs::References<'_>` | 36 | 237 |
 | `reflogs` | `grit_lib::repo_handles::RepositoryReflogs<'_>` | 24 | 21 |
 | `remotes` | `grit_lib::repo_handles::RepositoryRemotes<'_>` | 44 | 90 |
 | `revwalk` | `grit_lib::revwalk::handle::RevWalk<'_>` | 164 | 157 |
