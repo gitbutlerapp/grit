@@ -1952,10 +1952,7 @@ fn abort_revert_preserves_unrelated_unstaged_edit_matches_git() {
     )
     .expect("revert");
     assert!(matches!(out, SequenceOutcome::Conflicts { .. }));
-    git_expect_failure(
-        git_root.path(),
-        &["revert", "--no-edit", &source.to_hex()],
-    );
+    git_expect_failure(git_root.path(), &["revert", "--no-edit", &source.to_hex()]);
     assert!(!git(grit_root.path(), &["ls-files", "-u"]).trim().is_empty());
 
     const EDIT: &str = "keep this unstaged edit\n";
@@ -2048,7 +2045,9 @@ fn abort_revert_refuses_when_staged_and_worktree_diverge() {
     assert!(
         matches!(
             err,
-            grit_lib::error::Error::Worktree(grit_lib::worktree::WorktreeError::WouldOverwrite { .. })
+            grit_lib::error::Error::Worktree(
+                grit_lib::worktree::WorktreeError::WouldOverwrite { .. }
+            )
         ),
         "expected WouldOverwrite, got {err:?}"
     );
@@ -2091,10 +2090,75 @@ fn abort_pick_after_clean_step_refuses_dirty_success_path() {
     assert!(
         matches!(
             err,
-            grit_lib::error::Error::Worktree(grit_lib::worktree::WorktreeError::WouldOverwrite { .. })
+            grit_lib::error::Error::Worktree(
+                grit_lib::worktree::WorktreeError::WouldOverwrite { .. }
+            )
         ),
         "expected WouldOverwrite, got {err:?}"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn abort_pick_refuses_executable_bit_on_added_path_matches_git() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let grit_root = tempfile::tempdir().expect("tempdir");
+    let git_root = tempfile::tempdir().expect("tempdir");
+    init_repo(grit_root.path());
+    init_repo(git_root.path());
+    for root in [grit_root.path(), git_root.path()] {
+        commit_file(root, "shared.txt", "base\n", "base");
+        git(root, &["switch", "-c", "topic"]);
+        commit_file(root, "added", "new\n", "add file");
+        fs::write(root.join("shared.txt"), "topic\n").unwrap();
+        git(root, &["add", "shared.txt"]);
+        git(root, &["commit", "-qm", "t2"]);
+        git(root, &["switch", "main"]);
+        fs::write(root.join("shared.txt"), "main\n").unwrap();
+        git(root, &["add", "shared.txt"]);
+        git(root, &["commit", "-qm", "main"]);
+    }
+    let c1 = oid_from_rev(grit_root.path(), "topic~1");
+    let c2 = oid_from_rev(grit_root.path(), "topic");
+
+    let grit_repo = open_repo(grit_root.path());
+    let out = start_replay_sequence(
+        &grit_repo,
+        &pick_req(vec![c1, c2], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("partial pick");
+    assert!(matches!(out, SequenceOutcome::Conflicts { .. }));
+
+    git(git_root.path(), &["cherry-pick", &c1.to_hex()]);
+    git_expect_failure(git_root.path(), &["cherry-pick", &c2.to_hex()]);
+
+    for root in [grit_root.path(), git_root.path()] {
+        let mut perms = fs::metadata(root.join("added"))
+            .expect("added")
+            .permissions();
+        perms.set_mode(0o100755);
+        fs::set_permissions(root.join("added"), perms).expect("chmod");
+    }
+
+    let err = abort_replay_sequence(&grit_repo).expect_err("abort refused");
+    assert!(
+        matches!(
+            err,
+            grit_lib::error::Error::Worktree(
+                grit_lib::worktree::WorktreeError::WouldOverwrite { .. }
+            )
+        ),
+        "expected WouldOverwrite, got {err:?}"
+    );
+    git_expect_failure(git_root.path(), &["cherry-pick", "--abort"]);
+
+    assert!(grit_root.path().join("added").is_file());
+    assert!(git_root.path().join("added").is_file());
+    assert!(grit_root.path().join(".git/CHERRY_PICK_HEAD").is_file());
+    assert!(git_root.path().join(".git/CHERRY_PICK_HEAD").is_file());
 }
 
 #[test]
@@ -2114,10 +2178,7 @@ fn abort_revert_resets_edited_conflict_file_matches_git() {
         &CancelToken::never(),
     )
     .expect("revert");
-    git_expect_failure(
-        git_root.path(),
-        &["revert", "--no-edit", &source.to_hex()],
-    );
+    git_expect_failure(git_root.path(), &["revert", "--no-edit", &source.to_hex()]);
 
     fs::write(grit_root.path().join("file"), "user conflict edit\n").unwrap();
     fs::write(git_root.path().join("file"), "user conflict edit\n").unwrap();

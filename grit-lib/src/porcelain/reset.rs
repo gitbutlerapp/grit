@@ -666,6 +666,7 @@ fn merge_reset_verify_index_worktree(
 ) -> Result<()> {
     let unmerged = merge_abort_unmerged_paths(index);
     let config = repo.config().snapshot()?;
+    let mode_policy = crate::index::WorktreeModePolicy::from_config(config.as_ref());
     let rules = WorktreeRules::from_parts_with_config(repo, index, Arc::clone(&config))?;
     let sparse = SparseCheckout::load(repo)?;
     let mut blocked = Vec::new();
@@ -693,6 +694,10 @@ fn merge_reset_verify_index_worktree(
             continue;
         };
         if !meta.is_file() {
+            blocked.push(rel);
+            continue;
+        }
+        if !mode_policy.worktree_mode_matches(crate::diff::mode_from_metadata(&meta), entry.mode) {
             blocked.push(rel);
             continue;
         }
@@ -3120,5 +3125,106 @@ mod tests {
         );
         assert_eq!(git(root, &["status", "--porcelain"]), "?? d01/\n");
         git(root, &["fsck", "--no-progress"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn merge_reset_abort_refuses_executable_bit_on_pick_added_path() {
+        use crate::porcelain::replay::ReplayDirection;
+        use crate::porcelain::replay_sequence::{
+            abort_replay_sequence, start_replay_sequence, ReplayOptions, ReplaySequenceRequest,
+            SequenceOutcome,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        fn git_cmd(root: &std::path::Path, args: &[&str]) {
+            let out = Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo =
+            init_repository(dir.path(), false, "main", None, RefStorageFormat::Files).unwrap();
+        git_cmd(dir.path(), &["config", "user.email", "t@example.com"]);
+        git_cmd(dir.path(), &["config", "user.name", "T"]);
+        git_cmd(dir.path(), &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.path().join("shared.txt"), "base\n").unwrap();
+        git_cmd(dir.path(), &["add", "shared.txt"]);
+        git_cmd(dir.path(), &["commit", "-qm", "base"]);
+        git_cmd(dir.path(), &["switch", "-c", "topic"]);
+        std::fs::write(dir.path().join("added"), "new\n").unwrap();
+        git_cmd(dir.path(), &["add", "added"]);
+        git_cmd(dir.path(), &["commit", "-qm", "add"]);
+        std::fs::write(dir.path().join("shared.txt"), "topic\n").unwrap();
+        git_cmd(dir.path(), &["add", "shared.txt"]);
+        git_cmd(dir.path(), &["commit", "-qm", "conflict"]);
+        let c1_hex = String::from_utf8(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args(["rev-parse", "topic~1"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let c2_hex = String::from_utf8(
+            Command::new("git")
+                .current_dir(dir.path())
+                .args(["rev-parse", "topic"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let c1 = ObjectId::from_hex(c1_hex.trim()).unwrap();
+        let c2 = ObjectId::from_hex(c2_hex.trim()).unwrap();
+        git_cmd(dir.path(), &["switch", "main"]);
+        std::fs::write(dir.path().join("shared.txt"), "main\n").unwrap();
+        git_cmd(dir.path(), &["add", "shared.txt"]);
+        git_cmd(dir.path(), &["commit", "-qm", "main"]);
+
+        let out = start_replay_sequence(
+            &repo,
+            &ReplaySequenceRequest::new(
+                vec![c1, c2],
+                ReplayDirection::Pick,
+                "T <t@example.com> 0 +0000".parse().unwrap(),
+            )
+            .with_options(ReplayOptions::default()),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("pick");
+        assert!(matches!(out, SequenceOutcome::Conflicts { .. }));
+
+        let mut perms = std::fs::metadata(dir.path().join("added"))
+            .expect("added")
+            .permissions();
+        perms.set_mode(0o100755);
+        std::fs::set_permissions(dir.path().join("added"), perms).expect("chmod");
+
+        let err = abort_replay_sequence(&repo).expect_err("abort refused");
+        assert!(
+            matches!(err, Error::Worktree(WorktreeError::WouldOverwrite { .. })),
+            "expected WouldOverwrite, got {err:?}"
+        );
+        assert!(dir.path().join("added").is_file());
+        assert!(dir.path().join(".git/CHERRY_PICK_HEAD").is_file());
     }
 }
