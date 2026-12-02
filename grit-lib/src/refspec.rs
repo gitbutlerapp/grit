@@ -14,6 +14,7 @@
 //! [`valid_push_refspec`].
 
 use crate::check_ref_format::{check_refname_format, RefFormatOptions};
+use crate::objects::ObjectId;
 
 /// A parsed refspec item.
 ///
@@ -58,14 +59,6 @@ impl std::fmt::Display for RefspecError {
 }
 
 impl std::error::Error for RefspecError {}
-
-/// Length of a full SHA-1 hex object id.
-const SHA1_HEXSZ: usize = 40;
-
-/// Returns `true` when `s` is a string of exactly `SHA1_HEXSZ` hex digits.
-fn is_exact_sha1_hex(s: &str) -> bool {
-    s.len() == SHA1_HEXSZ && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 /// Validate `name` as a refname using the same flags as Git's
 /// `check_refname_format` with `REFNAME_ALLOW_ONELEVEL` and, when `is_glob` is
@@ -165,8 +158,8 @@ fn parse_refspec(refspec: &str, fetch: bool) -> Result<RefspecItem, RefspecError
         // Negative refspecs only have a LHS.
         if src.is_empty() {
             return Err(invalid()); // must not be empty
-        } else if is_exact_sha1_hex(src) {
-            return Err(invalid()); // cannot be exact sha1
+        } else if ObjectId::is_full_hex(src) {
+            return Err(invalid()); // cannot be exact object id
         } else if refname_ok(src, is_glob) {
             // valid looking ref is ok
         } else {
@@ -179,7 +172,7 @@ fn parse_refspec(refspec: &str, fetch: bool) -> Result<RefspecItem, RefspecError
         // LHS
         if src.is_empty() {
             // empty is ok; it means "HEAD"
-        } else if is_exact_sha1_hex(src) {
+        } else if ObjectId::is_full_hex(src) {
             item.exact_sha1 = true; // ok
         } else if refname_ok(src, is_glob) {
             // valid looking ref is ok
@@ -455,5 +448,47 @@ mod tests {
         ];
         assert!(fetch_specs_bind_local_ref(&specs, "refs/remotes/origin/main").is_some());
         assert!(fetch_specs_bind_local_ref(&specs, "refs/remotes/origin/private").is_none());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn exact_object_id_fetch_and_negative_refspecs() {
+        let sha1 = "0123456789abcdef0123456789ABCDEF01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789ABCDEF0123456789abcdef";
+
+        for oid in [sha1, sha256] {
+            let bare = parse_fetch_refspec(oid).unwrap();
+            assert!(bare.exact_sha1, "expected exact_sha1 for '{oid}'");
+            assert_eq!(bare.src.as_deref(), Some(oid));
+            assert_eq!(bare.dst, None);
+
+            let empty_dst = parse_fetch_refspec(&format!("{oid}:")).unwrap();
+            assert!(empty_dst.exact_sha1, "expected exact_sha1 for '{oid}:'");
+            assert!(!empty_dst.force);
+            assert_eq!(empty_dst.src.as_deref(), Some(oid));
+            assert_eq!(empty_dst.dst.as_deref(), Some(""));
+
+            let forced_dst = parse_fetch_refspec(&format!("+{oid}:refs/heads/imported")).unwrap();
+            assert!(forced_dst.exact_sha1);
+            assert!(forced_dst.force);
+            assert_eq!(forced_dst.src.as_deref(), Some(oid));
+            assert_eq!(forced_dst.dst.as_deref(), Some("refs/heads/imported"));
+
+            fetch_invalid(&format!("^{oid}"));
+            push_invalid(&format!("^{oid}"));
+            fetch_invalid(&format!("{oid}:refs/heads/bad name"));
+        }
+
+        // Hex strings of non-OID lengths (e.g. 39 or 63 chars) are treated as ordinary
+        // one-level ref names rather than exact object IDs.
+        for non_full in [&"a".repeat(39), &"a".repeat(63), &"a".repeat(65)] {
+            let item = parse_fetch_refspec(&format!("{non_full}:")).unwrap();
+            assert!(
+                !item.exact_sha1,
+                "did not expect exact_sha1 for len {}",
+                non_full.len()
+            );
+            fetch_valid(&format!("^{non_full}"));
+        }
     }
 }
