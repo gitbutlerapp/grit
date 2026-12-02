@@ -1853,7 +1853,7 @@ pub(crate) fn abort_branch_merge(repo: &Repository) -> Result<()> {
     restore_pre_merge_state(repo)
 }
 
-fn merge_abort_unmerged_paths(index: &Index) -> HashSet<Vec<u8>> {
+pub(crate) fn merge_abort_unmerged_paths(index: &Index) -> HashSet<Vec<u8>> {
     index
         .entries()
         .iter()
@@ -1863,7 +1863,7 @@ fn merge_abort_unmerged_paths(index: &Index) -> HashSet<Vec<u8>> {
 }
 
 /// Stage-0 rows for merge abort checkout diffing: omit paths that still have unmerged stages.
-fn merge_abort_index_for_diff(index: &Index) -> Index {
+pub(crate) fn merge_abort_index_for_diff(index: &Index) -> Index {
     let unmerged = merge_abort_unmerged_paths(index);
     let mut diff_index = Index {
         version: index.version,
@@ -1894,7 +1894,7 @@ fn merge_abort_changed_paths(changes: &[crate::diff::DiffEntry]) -> HashSet<Vec<
         .collect()
 }
 
-fn merge_abort_finalize_index_stats(
+pub(crate) fn merge_abort_finalize_index_stats(
     repo: &Repository,
     old_index: &Index,
     changes: &[crate::diff::DiffEntry],
@@ -1925,7 +1925,7 @@ fn merge_abort_finalize_index_stats(
     Ok(())
 }
 
-fn merge_abort_append_unmerged_tree_checkouts(
+pub(crate) fn merge_abort_append_unmerged_tree_checkouts(
     odb: &crate::odb::Odb,
     head_tree: &ObjectId,
     unmerged: &HashSet<Vec<u8>>,

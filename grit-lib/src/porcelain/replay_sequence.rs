@@ -25,13 +25,12 @@ use crate::merge_trees::{
 };
 use crate::objects::{parse_commit, CommitData, ObjectId};
 use crate::operation::Conflict;
-use crate::porcelain::checkout::checkout_hard_to_tree_from_head_tree;
 use crate::porcelain::commit::{stamp_change_id_on_new_commit, write_commit_object};
 use crate::porcelain::commit_error::CommitError;
 use crate::porcelain::merge::{apply_conflict_merge_worktree, MemOverlayGuard};
 use crate::porcelain::merge_error::MergeError;
 use crate::porcelain::replay::ReplayDirection;
-use crate::porcelain::reset::{reset_to_commit, ResetMode, ResetOptions};
+use crate::porcelain::reset::reset_merge_to_commit;
 use crate::porcelain::revert::{merge_commit_message_for_revert, revert_mainline_extra_body};
 use crate::porcelain::tree_merge_checkout::{
     apply_clean_tree_merge_to_worktree, apply_clean_tree_merge_to_worktree_with_snapshot,
@@ -698,7 +697,7 @@ pub(crate) fn skip_replay_step(
     if !step_head_present && head_oid != active.abort_safety {
         return Err(MergeError::ReplaySkipAlreadyCommitted.into());
     }
-    reset_index_worktree_to_head(repo, &head_oid)?;
+    reset_index_worktree_to_head(repo, &head_oid, identity, progress, cancel)?;
     clear_step_heads(repo.git_dir(), active.direction)?;
     let mut todo = active.todo;
     let dropped = if todo.is_empty() {
@@ -822,11 +821,23 @@ pub(crate) fn abort_replay_sequence(repo: &Repository) -> Result<ReplayAbortOutc
         clear_replay_state(repo.git_dir())?;
         return Ok(ReplayAbortOutcome::ClearedInPlace);
     }
-    crate::rerere::rerere_clear(repo.git_dir())?;
     let restore_oid = read_sequencer_head(repo.git_dir())
         .or(read_orig_head_for_repository(repo).ok().flatten())
         .unwrap_or(active.abort_safety);
-    hard_reset_replay_tip(repo, branch_ref.as_deref(), restore_oid)?;
+    let identity = "Grit <grit@local> 0 +0000"
+        .parse()
+        .map_err(|e| Error::Object(ObjectError::InvalidSignature(e)))?;
+    reset_merge_to_commit(
+        repo,
+        restore_oid,
+        true,
+        &identity,
+        "abort replay",
+        &mut crate::progress::NullProgress,
+        &crate::progress::CancelToken::never(),
+    )?;
+    crate::rerere::rerere_clear(repo.git_dir())?;
+    let _ = branch_ref;
     clear_replay_state(repo.git_dir())?;
     Ok(ReplayAbortOutcome::Rewound)
 }
@@ -2196,34 +2207,22 @@ fn read_created_records(repo: &Repository) -> Result<Vec<ReplayCreated>> {
     Ok(out)
 }
 
-fn reset_index_worktree_to_head(repo: &Repository, head_oid: &ObjectId) -> Result<()> {
-    let head_tree = repo.odb().commit_tree(head_oid)?;
-    checkout_hard_to_tree_from_head_tree(
-        repo,
-        &head_tree,
-        &head_tree,
-        &mut crate::progress::NullProgress,
-        &crate::progress::CancelToken::never(),
-    )?;
-    Ok(())
-}
-
-fn hard_reset_replay_tip(
+fn reset_index_worktree_to_head(
     repo: &Repository,
-    branch_ref: Option<&str>,
-    target: ObjectId,
+    head_oid: &ObjectId,
+    identity: &crate::ident::Signature,
+    progress: &mut dyn ProgressSink,
+    cancel: &CancelToken,
 ) -> Result<()> {
-    let _ = branch_ref;
-    let identity = "Grit <grit@local> 0 +0000"
-        .parse()
-        .map_err(|e| Error::Object(ObjectError::InvalidSignature(e)))?;
-    reset_to_commit(
+    reset_merge_to_commit(
         repo,
-        &ResetOptions::new(target, ResetMode::Hard, identity, "abort replay"),
-        &mut crate::progress::NullProgress,
-        &crate::progress::CancelToken::never(),
-    )?;
-    Ok(())
+        *head_oid,
+        false,
+        identity,
+        "skip replay step",
+        progress,
+        cancel,
+    )
 }
 
 fn index_stage0_tree(repo: &Repository) -> Result<ObjectId> {

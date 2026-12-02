@@ -1925,3 +1925,276 @@ fn abort_grit_pick_with_stale_orig_head_rewinds_to_sequencer_head() {
     assert_no_replay_state(root.path());
     git_fsck_strict(root.path());
 }
+
+fn setup_revert_conflict_repo(root: &Path) -> ObjectId {
+    commit_file(root, "unrelated", "original\n", "init unrelated");
+    commit_file(root, "file", "before\n", "before");
+    commit_file(root, "file", "after\n", "after");
+    commit_file(root, "file", "conflict\n", "conflict");
+    oid_from_rev(root, "HEAD^")
+}
+
+#[test]
+fn abort_revert_preserves_unrelated_unstaged_edit_matches_git() {
+    let grit_root = tempfile::tempdir().expect("tempdir");
+    let git_root = tempfile::tempdir().expect("tempdir");
+    init_repo(grit_root.path());
+    init_repo(git_root.path());
+    let source = setup_revert_conflict_repo(grit_root.path());
+    let _ = setup_revert_conflict_repo(git_root.path());
+
+    let grit_repo = open_repo(grit_root.path());
+    let out = start_replay_sequence(
+        &grit_repo,
+        &revert_req(vec![source], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("revert");
+    assert!(matches!(out, SequenceOutcome::Conflicts { .. }));
+    git_expect_failure(
+        git_root.path(),
+        &["revert", "--no-edit", &source.to_hex()],
+    );
+    assert!(!git(grit_root.path(), &["ls-files", "-u"]).trim().is_empty());
+
+    const EDIT: &str = "keep this unstaged edit\n";
+    fs::write(grit_root.path().join("unrelated"), EDIT).unwrap();
+    fs::write(git_root.path().join("unrelated"), EDIT).unwrap();
+
+    abort_replay_sequence(&grit_repo).expect("abort");
+    git(git_root.path(), &["revert", "--abort"]);
+
+    assert_eq!(
+        fs::read_to_string(grit_root.path().join("unrelated")).unwrap(),
+        EDIT
+    );
+    assert_eq!(
+        git(grit_root.path(), &["status", "--porcelain"]),
+        git(git_root.path(), &["status", "--porcelain"])
+    );
+    assert_git_clean_worktree(grit_root.path());
+    assert_no_replay_state(grit_root.path());
+    git_fsck_strict(grit_root.path());
+}
+
+#[test]
+fn abort_pick_preserves_unrelated_unstaged_edit_matches_git() {
+    let grit_root = tempfile::tempdir().expect("tempdir");
+    let git_root = tempfile::tempdir().expect("tempdir");
+    init_repo(grit_root.path());
+    init_repo(git_root.path());
+    for root in [grit_root.path(), git_root.path()] {
+        commit_file(root, "unrelated", "original\n", "init unrelated");
+        commit_file(root, "file", "base\n", "base");
+        git(root, &["switch", "-c", "topic"]);
+        fs::write(root.join("file"), "topic\n").unwrap();
+        git(root, &["commit", "-qam", "topic"]);
+        git(root, &["switch", "main"]);
+        fs::write(root.join("file"), "main\n").unwrap();
+        git(root, &["commit", "-qam", "main"]);
+    }
+    let pick = oid_from_rev(grit_root.path(), "topic");
+
+    let grit_repo = open_repo(grit_root.path());
+    let out = start_replay_sequence(
+        &grit_repo,
+        &pick_req(vec![pick], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("pick");
+    assert!(matches!(out, SequenceOutcome::Conflicts { .. }));
+    git_expect_failure(git_root.path(), &["cherry-pick", &pick.to_hex()]);
+
+    const EDIT: &str = "keep this unstaged edit\n";
+    fs::write(grit_root.path().join("unrelated"), EDIT).unwrap();
+    fs::write(git_root.path().join("unrelated"), EDIT).unwrap();
+
+    abort_replay_sequence(&grit_repo).expect("abort");
+    git(git_root.path(), &["cherry-pick", "--abort"]);
+
+    assert_eq!(
+        fs::read_to_string(grit_root.path().join("unrelated")).unwrap(),
+        EDIT
+    );
+    assert_eq!(
+        git(grit_root.path(), &["status", "--porcelain"]),
+        git(git_root.path(), &["status", "--porcelain"])
+    );
+    git_fsck_strict(grit_root.path());
+}
+
+#[test]
+fn abort_revert_refuses_when_staged_and_worktree_diverge() {
+    let root = tempfile::tempdir().expect("tempdir");
+    init_repo(root.path());
+    let source = setup_revert_conflict_repo(root.path());
+
+    let repo = open_repo(root.path());
+    start_replay_sequence(
+        &repo,
+        &revert_req(vec![source], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("revert conflicts");
+
+    git(root.path(), &["add", "file"]);
+    fs::write(root.path().join("file"), "different worktree\n").unwrap();
+    fs::write(root.path().join("unrelated"), "saved edit\n").unwrap();
+
+    let err = abort_replay_sequence(&repo).expect_err("abort refused");
+    assert!(
+        matches!(
+            err,
+            grit_lib::error::Error::Worktree(grit_lib::worktree::WorktreeError::WouldOverwrite { .. })
+        ),
+        "expected WouldOverwrite, got {err:?}"
+    );
+    assert!(root.path().join(".git/REVERT_HEAD").is_file());
+    assert_eq!(
+        fs::read_to_string(root.path().join("unrelated")).unwrap(),
+        "saved edit\n"
+    );
+}
+
+#[test]
+fn abort_pick_after_clean_step_refuses_dirty_success_path() {
+    let root = tempfile::tempdir().expect("tempdir");
+    init_repo(root.path());
+    commit_file(root.path(), "shared.txt", "base\n", "base");
+    git(root.path(), &["switch", "-c", "topic"]);
+    commit_file(root.path(), "only-topic.txt", "one\n", "t1");
+    fs::write(root.path().join("shared.txt"), "topic\n").unwrap();
+    git(root.path(), &["add", "shared.txt"]);
+    git(root.path(), &["commit", "-qm", "t2"]);
+    let c1 = oid_from_rev(root.path(), "topic~1");
+    let c2 = oid_from_rev(root.path(), "topic");
+    git(root.path(), &["switch", "main"]);
+    fs::write(root.path().join("shared.txt"), "main\n").unwrap();
+    git(root.path(), &["add", "shared.txt"]);
+    git(root.path(), &["commit", "-qm", "main"]);
+
+    let repo = open_repo(root.path());
+    let out = start_replay_sequence(
+        &repo,
+        &pick_req(vec![c1, c2], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("partial pick");
+    assert!(matches!(out, SequenceOutcome::Conflicts { .. }));
+    fs::write(root.path().join("only-topic.txt"), "dirty\n").unwrap();
+
+    let err = abort_replay_sequence(&repo).expect_err("abort refused");
+    assert!(
+        matches!(
+            err,
+            grit_lib::error::Error::Worktree(grit_lib::worktree::WorktreeError::WouldOverwrite { .. })
+        ),
+        "expected WouldOverwrite, got {err:?}"
+    );
+}
+
+#[test]
+fn abort_revert_resets_edited_conflict_file_matches_git() {
+    let grit_root = tempfile::tempdir().expect("tempdir");
+    let git_root = tempfile::tempdir().expect("tempdir");
+    init_repo(grit_root.path());
+    init_repo(git_root.path());
+    let source = setup_revert_conflict_repo(grit_root.path());
+    let _ = setup_revert_conflict_repo(git_root.path());
+
+    let grit_repo = open_repo(grit_root.path());
+    start_replay_sequence(
+        &grit_repo,
+        &revert_req(vec![source], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("revert");
+    git_expect_failure(
+        git_root.path(),
+        &["revert", "--no-edit", &source.to_hex()],
+    );
+
+    fs::write(grit_root.path().join("file"), "user conflict edit\n").unwrap();
+    fs::write(git_root.path().join("file"), "user conflict edit\n").unwrap();
+    fs::write(grit_root.path().join("unrelated"), "keep\n").unwrap();
+    fs::write(git_root.path().join("unrelated"), "keep\n").unwrap();
+
+    abort_replay_sequence(&grit_repo).expect("abort");
+    git(git_root.path(), &["revert", "--abort"]);
+
+    assert_eq!(
+        fs::read_to_string(grit_root.path().join("file")).unwrap(),
+        fs::read_to_string(git_root.path().join("file")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(grit_root.path().join("unrelated")).unwrap(),
+        "keep\n"
+    );
+    assert_git_clean_worktree(grit_root.path());
+}
+
+#[test]
+fn skip_replay_preserves_unrelated_unstaged_edit_matches_git() {
+    let grit_root = tempfile::tempdir().expect("tempdir");
+    let git_root = tempfile::tempdir().expect("tempdir");
+    init_repo(grit_root.path());
+    init_repo(git_root.path());
+    for root in [grit_root.path(), git_root.path()] {
+        commit_file(root, "unrelated", "original\n", "init unrelated");
+        commit_file(root, "f", "base\n", "base");
+        git(root, &["switch", "-c", "topic"]);
+        fs::write(root.join("f"), "topic\n").unwrap();
+        git(root, &["commit", "-qam", "topic-f"]);
+        commit_file(root, "a.txt", "a\n", "a");
+        git(root, &["switch", "main"]);
+        fs::write(root.join("f"), "main\n").unwrap();
+        git(root, &["commit", "-qam", "main"]);
+    }
+    let c1 = oid_from_rev(grit_root.path(), "topic");
+    let c2 = oid_from_rev(grit_root.path(), "topic~0");
+
+    let grit_repo = open_repo(grit_root.path());
+    start_replay_sequence(
+        &grit_repo,
+        &pick_req(vec![c1, c2], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("pick");
+
+    let grit_git_repo = open_repo(git_root.path());
+    start_replay_sequence(
+        &grit_git_repo,
+        &pick_req(vec![c1, c2], ReplayOptions::default()),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("pick on git mirror");
+
+    const EDIT: &str = "keep this unstaged edit\n";
+    fs::write(grit_root.path().join("unrelated"), EDIT).unwrap();
+    fs::write(git_root.path().join("unrelated"), EDIT).unwrap();
+
+    skip_replay_step(
+        &grit_repo,
+        &replay_ident(),
+        &mut NullProgress,
+        &CancelToken::never(),
+    )
+    .expect("skip");
+    git(git_root.path(), &["cherry-pick", "--skip"]);
+
+    assert_eq!(
+        fs::read_to_string(grit_root.path().join("unrelated")).unwrap(),
+        EDIT
+    );
+    assert_eq!(
+        git(grit_root.path(), &["status", "--porcelain"]),
+        git(git_root.path(), &["status", "--porcelain"])
+    );
+}

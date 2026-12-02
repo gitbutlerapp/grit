@@ -32,8 +32,8 @@ Revert either completes a step, stops for conflicts or an empty commit, or chang
 | `<commit>…` | Commits or revision ranges to revert (required unless continuing). |
 | `--mainline <n>` | Parent number when reverting a merge commit. |
 | `--continue` | Finish a revert stopped on conflicts or an empty commit. |
-| `--abort` | Cancel the in-progress revert and restore the branch tip and worktree (conflict-only files from the other side are removed). Uses `sequencer/head` when grit wrote a sequencer directory; otherwise resets the index and worktree to the current tip (including after a conflicting `git revert`). A stale `ORIG_HEAD` from an earlier operation is ignored. |
-| `--skip` | Skip the current commit and continue with the rest of the sequence; the worktree is reset to the saved tip, including removing conflict-only paths. |
+| `--abort` | Cancel the in-progress revert with a merge-style reset to the restore commit (`sequencer/head` when grit wrote a sequencer, otherwise the current tip before the revert; a stale `ORIG_HEAD` is ignored). Tracks that already match the restore tree keep their worktree bytes, including unrelated unstaged edits; conflicted paths are realigned from that tree; conflict-only additions are removed. Refuses when an unstaged edit on a path that must move would be lost, leaving `REVERT_HEAD` and the sequencer intact. |
+| `--skip` | Skip the current step and continue the sequence with a merge-style reset of the index and worktree to the saved tip (same preservation and refusal rules as `--abort`, without moving the branch). Conflict-only paths from the skipped step are removed. |
 | `--no-commit` | Apply the revert to the index only; do not create a commit yet. |
 | `--empty stop\|keep\|drop` | When a step would not change the tree: stop (default), record an empty commit, or skip the step. |
 | `-m`, `--message` | Replace the revert message (**single commit only**). |

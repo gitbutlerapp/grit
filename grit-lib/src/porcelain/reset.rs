@@ -3,12 +3,20 @@
 use crate::diff::DiffEntry;
 use crate::error::ObjectError;
 use crate::error::RefError;
-use crate::error::{Error, Result};
+use crate::error::{Error, OverwriteReason, Result};
 use crate::ident::Signature;
-use crate::index::IndexError;
-use crate::objects::{parse_commit, ObjectId, ObjectKind};
-use crate::porcelain::checkout::checkout_hard_to_tree_from_head_tree;
+use crate::index::{Index, IndexError};
+use crate::objects::{parse_commit, FileMode, ObjectId, ObjectKind};
+use crate::porcelain::checkout::{
+    self, checkout_diff_align_index_to_tree, checkout_hard_to_tree_from_head_tree,
+    CheckoutApplyOptions, CheckoutIndexWrite,
+};
+use crate::porcelain::index_from_tree;
 use crate::porcelain::index_from_tree::index_from_tree_with_owned_seed_worktree_stats;
+use crate::porcelain::merge::{
+    merge_abort_append_unmerged_tree_checkouts, merge_abort_finalize_index_stats,
+    merge_abort_index_for_diff, merge_abort_unmerged_paths,
+};
 use crate::porcelain::orphans::compute_orphan_info;
 use crate::porcelain::switch::{
     checkout_tree_transition_allow_local_reset, keep_style_transition_would_block_paths_for_preview,
@@ -17,10 +25,15 @@ use crate::porcelain::worktree_guard::{load_worktree_snapshot, local_change_diff
 use crate::refs;
 use crate::refs::store::{Expected, RawRef};
 use crate::repo::Repository;
+use crate::sparse_checkout::SparseCheckout;
 use crate::state::{
     clear_merge_state, clear_replay_state, resolve_head_for_repository, write_orig_head, HeadState,
 };
 use crate::worktree::WorktreeError;
+use crate::worktree_rules::WorktreeRules;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
 
 pub use crate::porcelain::orphans::{OrphanedCommitSummary, DEFAULT_ORPHAN_LIMIT};
 
@@ -512,6 +525,203 @@ fn move_head_tip(
         )?;
     }
     Ok(moved.to_owned())
+}
+
+/// Align the index and worktree to `target`'s tree the way `git reset --merge` does.
+///
+/// Stage-0 paths already matching the target tree keep their worktree bytes (including
+/// unrelated unstaged edits). Unmerged entries are rebuilt from the target and stages are
+/// dropped. Before changing anything, stage-0 paths that need an index update must have a
+/// worktree that still matches the index; otherwise [`crate::worktree::WorktreeError::WouldOverwrite`]
+/// is returned and nothing is changed.
+///
+/// When `update_head` is true, moves the branch tip or detached `HEAD` to `target` with a
+/// reflog entry built from `identity` and `reflog_message`.
+///
+/// # Errors
+///
+/// Returns [`crate::worktree::WorktreeError::WouldOverwrite`] when local edits would be lost,
+/// [`Error::LockHeld`] when `index.lock` is held, and propagates object, checkout, and I/O failures.
+pub(crate) fn reset_merge_to_commit(
+    repo: &Repository,
+    target: ObjectId,
+    update_head: bool,
+    identity: &Signature,
+    reflog_message: &str,
+    progress: &mut dyn crate::progress::ProgressSink,
+    cancel: &crate::progress::CancelToken,
+) -> Result<()> {
+    identity
+        .validate()
+        .map_err(|e| Error::Object(ObjectError::InvalidSignature(e)))?;
+    let work_tree = repo.work_tree().ok_or_else(|| {
+        Error::Worktree(WorktreeError::Path {
+            detail: "cannot merge-reset a bare repository's working tree".into(),
+        })
+    })?;
+    let target_tree = commit_tree_oid(repo, &target)?;
+    let old_index = repo.load_index()?;
+    merge_reset_verify_index_worktree(repo, work_tree, &old_index, &target_tree)?;
+    let mut index = repo.load_index()?;
+    let mut conflict_only: Vec<Vec<u8>> = index
+        .entries()
+        .iter()
+        .filter(|e| {
+            e.stage() != 0
+                && repo
+                    .odb()
+                    .tree_entry_at_path(&target_tree, &e.path)
+                    .ok()
+                    .flatten()
+                    .is_none()
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    conflict_only.sort();
+    conflict_only.dedup();
+
+    let unmerged = merge_abort_unmerged_paths(&index);
+    let diff_source = merge_abort_index_for_diff(&index);
+    let mut changes = checkout_diff_align_index_to_tree(repo.odb(), &diff_source, &target_tree)?;
+    merge_abort_append_unmerged_tree_checkouts(repo.odb(), &target_tree, &unmerged, &mut changes)?;
+    index = index_from_tree::index_from_tree_with_seeded_stats(repo, &target_tree, &old_index)?;
+    index_from_tree::prepare_index_for_tree_transition(repo, &target_tree, &mut index)?;
+    let mut lock = repo.lock_index()?;
+    checkout::checkout_tree_changes_with_index_opts(
+        repo,
+        &changes,
+        &mut index,
+        progress,
+        cancel,
+        CheckoutApplyOptions {
+            parallel_prepare_blobs: false,
+            checkout_parallel_threshold: None,
+            checkout_result_tree: Some(target_tree),
+            ..CheckoutApplyOptions::default()
+        },
+        None,
+        CheckoutIndexWrite::Commit(&mut lock),
+    )?;
+    merge_abort_finalize_index_stats(repo, &old_index, &changes)?;
+    let mut remove_paths = conflict_only;
+    for entry in old_index.entries() {
+        if entry.stage() != 0 {
+            continue;
+        }
+        if repo
+            .odb()
+            .tree_entry_at_path(&target_tree, &entry.path)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            continue;
+        }
+        remove_paths.push(entry.path.clone());
+    }
+    remove_paths.sort();
+    remove_paths.dedup();
+    for path in remove_paths {
+        let abs = crate::index::worktree_path_from_index_rel(work_tree, &path);
+        if abs.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+            fs::remove_file(&abs)?;
+            checkout::remove_empty_parent_dirs(work_tree, &abs);
+        }
+    }
+    if update_head {
+        let head = resolve_head_for_repository(repo)?;
+        let previous = head
+            .oid()
+            .copied()
+            .ok_or(Error::Ref(RefError::UnbornHead))?;
+        if previous != target {
+            let opts = ResetOptions::new(
+                target,
+                ResetMode::Soft,
+                identity.clone(),
+                reflog_message.to_owned(),
+            );
+            move_head_tip(repo, &head, previous, &opts, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn index_stage0_matches_tree(
+    odb: &crate::odb::Odb,
+    target_tree: &ObjectId,
+    entry: &crate::index::IndexEntry,
+) -> Result<bool> {
+    let Some(tree_entry) = odb.tree_entry_at_path(target_tree, &entry.path)? else {
+        return Ok(false);
+    };
+    Ok(tree_entry.mode == entry.mode && tree_entry.oid == entry.oid)
+}
+
+fn merge_reset_verify_index_worktree(
+    repo: &Repository,
+    work_tree: &Path,
+    index: &Index,
+    target_tree: &ObjectId,
+) -> Result<()> {
+    let unmerged = merge_abort_unmerged_paths(index);
+    let config = repo.config().snapshot()?;
+    let rules = WorktreeRules::from_parts_with_config(repo, index, Arc::clone(&config))?;
+    let sparse = SparseCheckout::load(repo)?;
+    let mut blocked = Vec::new();
+    let odb = repo.odb();
+    for entry in index.entries() {
+        if entry.stage() != 0 || unmerged.contains(&entry.path) {
+            continue;
+        }
+        if sparse
+            .as_ref()
+            .is_some_and(|s| !s.includes_index_path(&entry.path))
+        {
+            continue;
+        }
+        if entry.mode == FileMode::GITLINK {
+            continue;
+        }
+        if index_stage0_matches_tree(odb, target_tree, entry)? {
+            continue;
+        }
+        let rel = crate::repo_relpath::storage_string(&entry.path);
+        let abs = crate::index::worktree_path_from_index_rel(work_tree, &entry.path);
+        let Ok(meta) = fs::symlink_metadata(&abs) else {
+            blocked.push(rel);
+            continue;
+        };
+        if !meta.is_file() {
+            blocked.push(rel);
+            continue;
+        }
+        let attrs = rules.file_attrs(&rel, false);
+        let worktree_oid = crate::diff::hash_worktree_file(
+            odb,
+            &abs,
+            &meta,
+            rules.conversion(),
+            &attrs,
+            &rel,
+            None,
+            Some(rules.filter_process()),
+        )?;
+        if worktree_oid != entry.oid {
+            blocked.push(rel);
+        }
+    }
+    if blocked.is_empty() {
+        Ok(())
+    } else {
+        blocked.sort();
+        blocked.dedup();
+        Err(Error::Worktree(WorktreeError::WouldOverwrite {
+            reason: OverwriteReason::LocalChanges,
+            paths: blocked,
+            message: String::new(),
+        }))
+    }
 }
 
 #[cfg(test)]
