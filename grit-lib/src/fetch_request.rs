@@ -31,7 +31,7 @@ pub enum FetchRefspecSourceKind {
     DwimLiteral,
     /// Empty source (`HEAD` / `@`).
     Head,
-    /// Source is a 40-character object id.
+    /// Source is a full-length hex object id (SHA-1 or SHA-256).
     ObjectId,
 }
 
@@ -1110,6 +1110,34 @@ mod tests {
         let matched = matched_from_plan(&plan, adv(&refs));
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].oid, oid);
+    }
+
+    #[test]
+    fn object_id_refspec_sha256_empty_destination() {
+        let oid_hex = "c200a364325991f439702b21982ec2eb9a00a7f0eae0a9d6215ea3b21acd5c20";
+        let oid = ObjectId::from_hex(oid_hex).unwrap();
+        let refs: Vec<(String, ObjectId)> = vec![];
+        let plan = FetchRefspecPlan::resolve(
+            &FetchRefspecInput {
+                user_refspecs: vec![format!("{oid_hex}:")],
+                ..Default::default()
+            },
+            adv(&refs),
+        )
+        .unwrap();
+        let FetchRefspecPlan::Mixed { explicit, .. } = &plan else {
+            panic!("object id refspec should produce a mixed plan");
+        };
+        assert_eq!(explicit.len(), 1);
+        let entry = &explicit[0];
+        assert_eq!(entry.source_kind, FetchRefspecSourceKind::ObjectId);
+        assert_eq!(entry.oid, Some(oid));
+        assert_eq!(entry.local_ref, None);
+        assert_eq!(entry.remote_ref, oid_hex);
+        let matched = matched_from_plan(&plan, adv(&refs));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].oid, oid);
+        assert!(matched[0].local_ref.is_none());
     }
 
     #[test]

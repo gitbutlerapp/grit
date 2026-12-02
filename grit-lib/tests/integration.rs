@@ -728,6 +728,9 @@ mod fetch_local_empty_commit;
 #[path = "fetch_local_many_refs.rs"]
 mod fetch_local_many_refs;
 #[cfg(feature = "full-tests")]
+#[path = "fetch_local_oid_refspec_sha256.rs"]
+mod fetch_local_oid_refspec_sha256;
+#[cfg(feature = "full-tests")]
 #[path = "fetch_malicious_advertisement.rs"]
 mod fetch_malicious_advertisement;
 #[cfg(feature = "full-tests")]

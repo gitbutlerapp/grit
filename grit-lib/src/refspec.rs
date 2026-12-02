@@ -14,6 +14,7 @@
 //! [`valid_push_refspec`].
 
 use crate::check_ref_format::{check_refname_format, RefFormatOptions};
+use crate::objects::ObjectId;
 
 /// A parsed refspec item.
 ///
@@ -58,14 +59,6 @@ impl std::fmt::Display for RefspecError {
 }
 
 impl std::error::Error for RefspecError {}
-
-/// Length of a full SHA-1 hex object id.
-const SHA1_HEXSZ: usize = 40;
-
-/// Returns `true` when `s` is a string of exactly `SHA1_HEXSZ` hex digits.
-fn is_exact_sha1_hex(s: &str) -> bool {
-    s.len() == SHA1_HEXSZ && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 /// Validate `name` as a refname using the same flags as Git's
 /// `check_refname_format` with `REFNAME_ALLOW_ONELEVEL` and, when `is_glob` is
@@ -165,8 +158,8 @@ fn parse_refspec(refspec: &str, fetch: bool) -> Result<RefspecItem, RefspecError
         // Negative refspecs only have a LHS.
         if src.is_empty() {
             return Err(invalid()); // must not be empty
-        } else if is_exact_sha1_hex(src) {
-            return Err(invalid()); // cannot be exact sha1
+        } else if ObjectId::is_full_hex(src) {
+            return Err(invalid()); // cannot be exact object id
         } else if refname_ok(src, is_glob) {
             // valid looking ref is ok
         } else {
@@ -179,7 +172,7 @@ fn parse_refspec(refspec: &str, fetch: bool) -> Result<RefspecItem, RefspecError
         // LHS
         if src.is_empty() {
             // empty is ok; it means "HEAD"
-        } else if is_exact_sha1_hex(src) {
+        } else if ObjectId::is_full_hex(src) {
             item.exact_sha1 = true; // ok
         } else if refname_ok(src, is_glob) {
             // valid looking ref is ok
@@ -445,6 +438,22 @@ mod tests {
         let specs = vec![parse_fetch_refspec("+refs/heads/*:refs/remotes/origin/*").unwrap()];
         let binding = fetch_specs_bind_local_ref(&specs, "refs/remotes/origin/main").unwrap();
         assert_eq!(binding.upstream_ref, "refs/heads/main");
+    }
+
+    #[test]
+    fn fetch_exact_sha256_object_id_refspec() {
+        let hex64 = "c200a364325991f439702b21982ec2eb9a00a7f0eae0a9d6215ea3b21acd5c20";
+        assert!(ObjectId::is_full_hex(hex64));
+        let item = parse_fetch_refspec(&format!("{hex64}:")).expect("parse");
+        assert!(item.exact_sha1);
+        assert_eq!(item.src.as_deref(), Some(hex64));
+        assert_eq!(item.dst.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn fetch_negative_exact_sha256_object_id_is_invalid() {
+        let hex64 = "c200a364325991f439702b21982ec2eb9a00a7f0eae0a9d6215ea3b21acd5c20";
+        fetch_invalid(&format!("^{hex64}"));
     }
 
     #[test]
