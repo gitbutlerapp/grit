@@ -1,11 +1,11 @@
 //! RecordingRunner coverage for hooks and shell filters.
 
 use grit_lib::command_runner::hooks::{
-    run_hook_opts, CommitHookEnv, HookError, HookOutput, HookResult, HookStdio, RunHookOptions,
+    CommitHookEnv, HookError, HookOutput, HookResult, HookStdio,
 };
 use grit_lib::command_runner::{
     CommandEnvironment, CommandExit, CommandRunner, CommandSpec, CommandStdin, CommandStdio,
-    RecordedResponse, RecordingRunner, RunningCommand,
+    RecordedResponse, RecordingRunner, RunningCommand, ShellInvocation,
 };
 use grit_lib::config::environment::{Environment, RepositoryOptions};
 use grit_lib::error::{Error, FilterError};
@@ -330,6 +330,112 @@ fn configured_and_script_hooks_append_output_in_run_order() {
 }
 
 #[test]
+fn configured_hook_spawn_shapes_match_prepare_shell_cmd() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(tmp.path())
+        .status()
+        .expect("git init")
+        .success());
+
+    let git_dir = tmp.path().join(".git");
+    let runner = RecordingRunner::always_success();
+    runner.push_response(RecordedResponse::Exit(0));
+    runner.push_response(RecordedResponse::Exit(0));
+    runner.push_response(RecordedResponse::Exit(0));
+
+    fn run_hook(
+        git_dir: &Path,
+        work: &Path,
+        runner: Arc<RecordingRunner>,
+        command: &str,
+        event: &str,
+        hook_args: &[&str],
+    ) {
+        std::fs::write(
+            git_dir.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n[hook \"hc\"]\n\tcommand = {command}\n\tevent = {event}\n"
+            ),
+        )
+        .expect("config");
+        let mut hook_env = Environment::empty();
+        hook_env.cwd = work.to_path_buf();
+        let opts =
+            RepositoryOptions::with_environment(hook_env).with_command_runner(runner.clone());
+        let repo = Repository::open(git_dir, &&opts.with_work_tree(work)).expect("open");
+        repo.hooks()
+            .run(event, hook_args, None)
+            .expect("hook")
+            .check(event)
+            .expect("hook ok");
+    }
+
+    run_hook(
+        &git_dir,
+        tmp.path(),
+        Arc::clone(&runner),
+        "true",
+        "pre-commit",
+        &[],
+    );
+    let bare = runner.specs().last().expect("bare spec").clone();
+    assert!(bare.shell.is_none(), "bare command runs directly");
+    assert_eq!(bare.program, Path::new("true"));
+
+    run_hook(
+        &git_dir,
+        tmp.path(),
+        Arc::clone(&runner),
+        "sh -c 'exit 0'",
+        "pre-commit",
+        &[],
+    );
+    let shell_only = runner.specs().last().expect("shell-only spec").clone();
+    let ShellInvocation::DashC {
+        script,
+        argv0,
+        args,
+    } = shell_only.shell.expect("shell -c")
+    else {
+        panic!("unexpected shell mode");
+    };
+    assert_eq!(script, "sh -c 'exit 0'");
+    assert_eq!(argv0.as_deref(), Some("sh -c 'exit 0'"));
+    assert!(args.is_empty());
+
+    run_hook(
+        &git_dir,
+        tmp.path(),
+        Arc::clone(&runner),
+        "sh ./x.sh",
+        "commit-msg",
+        &[".git/COMMIT_EDITMSG"],
+    );
+    let with_args = runner.specs().last().expect("with-args spec").clone();
+    let ShellInvocation::DashC {
+        script,
+        argv0,
+        args,
+    } = with_args.shell.expect("shell -c with args")
+    else {
+        panic!("unexpected shell mode");
+    };
+    assert_eq!(script, "sh ./x.sh \"$@\"");
+    assert_eq!(argv0.as_deref(), Some("sh ./x.sh"));
+    assert_eq!(
+        args,
+        vec![OsString::from(".git/COMMIT_EDITMSG")],
+        "hook args follow the command name"
+    );
+    assert!(
+        with_args.program.file_stem().is_some_and(|s| s == "sh"),
+        "metacharacter commands still run through sh"
+    );
+}
+
+#[test]
 fn recording_runner_pre_commit_hook_argv_and_failure() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     assert!(Command::new("git")
@@ -375,12 +481,23 @@ fn recording_runner_pre_commit_hook_argv_and_failure() {
 
     let specs = runner.specs();
     assert_eq!(specs.len(), 1);
-    let prog = &specs[0].program;
+    let spec = &specs[0];
     assert!(
-        prog.file_stem().is_some_and(|stem| stem == "sh"),
+        spec.program.file_stem().is_some_and(|stem| stem == "sh"),
         "unexpected program: {}",
-        prog.display()
+        spec.program.display()
     );
+    let ShellInvocation::DashC {
+        script,
+        argv0,
+        args,
+    } = spec.shell.as_ref().expect("exit 42 uses sh -c")
+    else {
+        panic!("unexpected shell invocation");
+    };
+    assert_eq!(script, "exit 42");
+    assert_eq!(argv0.as_deref(), Some("exit 42"));
+    assert!(args.is_empty(), "pre-commit has no hook arguments");
 }
 
 #[test]
@@ -412,15 +529,11 @@ fn hook_environment_exports_repository_snapshot_not_process() {
     )
     .expect("open");
 
-    let config = repo.config().snapshot().expect("config");
-    run_hook_opts(
-        Some(&repo),
-        "pre-commit",
-        &[],
-        config.as_ref(),
-        RunHookOptions::default(),
-    )
-    .expect("hook");
+    repo.hooks()
+        .run("pre-commit", &[], None)
+        .expect("hook")
+        .check("pre-commit")
+        .expect("hook ok");
 
     let spec = runner.specs().into_iter().next().expect("spawn");
     assert!(

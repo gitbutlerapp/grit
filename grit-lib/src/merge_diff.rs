@@ -323,37 +323,6 @@ pub fn diff_forced_binary_by_driver(
     true
 }
 
-/// True when Git would wrap the textconv command with `sh -c 'cmd "$@"' -- ...`
-/// (`prepare_shell_cmd` in Git's `run-command.c`).
-fn textconv_cmd_needs_shell_wrapper(cmd_line: &str) -> bool {
-    cmd_line.chars().any(|c| {
-        matches!(
-            c,
-            '|' | '&'
-                | ';'
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '$'
-                | '`'
-                | '\\'
-                | '"'
-                | '\''
-                | ' '
-                | '\t'
-                | '\n'
-                | '*'
-                | '?'
-                | '['
-                | '#'
-                | '~'
-                | '='
-                | '%'
-        )
-    })
-}
-
 /// Run `diff.<driver>.textconv` on `input`; returns raw stdout on success.
 ///
 /// Matches Git's `run_textconv` / `prepare_shell_cmd`: by default the blob is written to a
@@ -397,7 +366,7 @@ pub fn run_textconv_raw(
     tmp.flush().ok()?;
     let path = tmp.path().to_owned();
 
-    let out = if textconv_cmd_needs_shell_wrapper(&cmd_line) {
+    let out = if crate::command_runner::shell_cmd_needs_shell_wrapper(&cmd_line) {
         let spec = CommandSpec {
             program: "sh".into(),
             args: Vec::new(),

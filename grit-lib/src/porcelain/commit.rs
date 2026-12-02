@@ -4297,9 +4297,19 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let repo = init_repo(root);
+        let prep = repo.git_dir().join("prep-msg.sh");
+        std::fs::write(&prep, "#!/bin/sh\necho \"prepared $2\" >>\"$1\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&prep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(
             repo.git_dir().join("config"),
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tlogAllRefUpdates = true\n[hook \"hc\"]\n\tcommand = true\n\tevent = pre-commit\n[hook \"hc2\"]\n\tcommand = true\n\tevent = commit-msg\n[hook \"hc3\"]\n\tcommand = true\n\tevent = post-commit\n[hook \"hp\"]\n\tcommand = echo \"prepared $2\" >>$1\n\tevent = prepare-commit-msg\n",
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tlogAllRefUpdates = true\n[hook \"hc\"]\n\tcommand = true\n\tevent = pre-commit\n[hook \"hc2\"]\n\tcommand = true\n\tevent = commit-msg\n[hook \"hc3\"]\n\tcommand = true\n\tevent = post-commit\n[hook \"hp\"]\n\tcommand = {}\n\tevent = prepare-commit-msg\n",
+                prep.display()
+            ),
         )
         .unwrap();
         fs::write(root.join("a.txt"), b"1\n").unwrap();

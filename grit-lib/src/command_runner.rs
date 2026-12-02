@@ -148,6 +148,37 @@ pub enum ShellInvocation {
     },
 }
 
+/// True when Git would wrap the command with `sh -c 'cmd "$@"' -- ...`
+/// (`prepare_shell_cmd` in Git's `run-command.c`).
+pub(crate) fn shell_cmd_needs_shell_wrapper(cmd_line: &str) -> bool {
+    cmd_line.chars().any(|c| {
+        matches!(
+            c,
+            '|' | '&'
+                | ';'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '$'
+                | '`'
+                | '\\'
+                | '"'
+                | '\''
+                | ' '
+                | '\t'
+                | '\n'
+                | '*'
+                | '?'
+                | '['
+                | '#'
+                | '~'
+                | '='
+                | '%'
+        )
+    })
+}
+
 /// Typed description of a subprocess to spawn.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1232,6 +1263,13 @@ mod tests {
 
     fn exe(name: &str) -> String {
         format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    }
+
+    #[test]
+    fn shell_cmd_needs_shell_wrapper_matches_git_metacharacters() {
+        assert!(!shell_cmd_needs_shell_wrapper("true"));
+        assert!(shell_cmd_needs_shell_wrapper("exit 42"));
+        assert!(shell_cmd_needs_shell_wrapper("sh ./probe.sh"));
     }
 
     #[test]

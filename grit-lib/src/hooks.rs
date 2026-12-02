@@ -666,22 +666,39 @@ impl HookSpawnContext<'_> {
         }
     }
 
-    /// Run a `hook.<name>.command` entry as `sh -c <command> hook <args>…`.
+    /// Run a `hook.<name>.command` entry the way Git runs `prepare_shell_cmd`:
+    /// spawn the command directly when it has no shell metacharacters; otherwise use
+    /// `sh -c` with `"$@"` forwarding when hook arguments are present.
     fn spawn_configured(
         &self,
         hook_name: &str,
         command: &str,
         args: &[&str],
     ) -> crate::error::Result<RunningCommand> {
-        let invocation = ShellInvocation::DashC {
-            script: command.to_owned(),
-            argv0: Some("hook".to_owned()),
-            args: args.iter().map(OsString::from).collect(),
-        };
-        self.spawn(
-            &self.interpreter_spec(hook_shell(self.env), invocation, args),
-            hook_name,
-        )
+        use crate::command_runner::shell_cmd_needs_shell_wrapper;
+        use std::path::PathBuf;
+
+        if shell_cmd_needs_shell_wrapper(command) {
+            let invocation = if args.is_empty() {
+                ShellInvocation::DashC {
+                    script: command.to_owned(),
+                    argv0: Some(command.to_owned()),
+                    args: Vec::new(),
+                }
+            } else {
+                ShellInvocation::DashC {
+                    script: format!("{command} \"$@\""),
+                    argv0: Some(command.to_owned()),
+                    args: args.iter().map(OsString::from).collect(),
+                }
+            };
+            self.spawn(
+                &self.interpreter_spec(hook_shell(self.env), invocation, args),
+                hook_name,
+            )
+        } else {
+            self.spawn(&self.spec(PathBuf::from(command), None, args), hook_name)
+        }
     }
 }
 

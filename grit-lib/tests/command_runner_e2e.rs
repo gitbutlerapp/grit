@@ -121,6 +121,67 @@ fn create_commit_aborts_on_pre_commit_hook_failure() {
 }
 
 #[test]
+fn commit_msg_configured_hook_receives_editmsg_path_argument() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = init_repo(tmp.path());
+    fs::write(
+        tmp.path().join("probe.sh"),
+        "#!/bin/sh\nprintf 'argc=%s arg=<%s>\\n' \"$#\" \"$1\" >&2\nexit 1\n",
+    )
+    .expect("probe");
+    let mut perms = fs::metadata(tmp.path().join("probe.sh"))
+        .expect("meta")
+        .permissions();
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o755);
+    fs::set_permissions(tmp.path().join("probe.sh"), perms).expect("chmod");
+    fs::write(
+        tmp.path().join(".git/config"),
+        "[core]\n\
+         \trepositoryformatversion = 0\n\
+         [hook \"probe\"]\n\
+         \tevent = commit-msg\n\
+         \tcommand = sh ./probe.sh\n",
+    )
+    .expect("config");
+    fs::write(tmp.path().join("a.txt"), b"x\n").expect("write");
+    repo.index()
+        .stage(
+            &StageOptions::default(),
+            &mut NullProgress,
+            &grit_lib::progress::CancelToken::never(),
+        )
+        .expect("stage");
+
+    let ident = "T <t@t> 1 +0000".to_string();
+    let err = repo
+        .commits()
+        .create_staged(
+            &{
+                let mut req = CommitRequest::new("hello commit");
+                req.author = Some(ident.parse().expect("signature"));
+                req.committer = Some(ident.parse().expect("signature"));
+                req.allow_empty = false;
+                req.sign_override = None;
+                req.amend = false;
+                req.assume_worktree_synced = false;
+                req
+            },
+            &mut NullProgress,
+            &grit_lib::progress::CancelToken::never(),
+        )
+        .expect_err("commit-msg hook should refuse");
+    let grit_lib::error::Error::Hook(HookError::Failed { output, .. }) = err else {
+        panic!("expected hook failure, got {err:?}");
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("argc=1") && stderr.contains("arg=<.git/COMMIT_EDITMSG>"),
+        "configured commit-msg hook must receive the message file: {stderr}"
+    );
+}
+
+#[test]
 fn commit_msg_hook_receives_editmsg_path_argument() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = init_repo(tmp.path());
