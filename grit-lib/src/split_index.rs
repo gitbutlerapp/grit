@@ -1726,4 +1726,53 @@ mod tests {
             .collect();
         assert_eq!(paths, vec!["a.txt".to_owned(), "c.txt".to_owned()]);
     }
+
+    #[test]
+    fn write_split_index_preserves_resolve_undo() {
+        use crate::index::{IndexFile, IndexLoadOptions};
+        use crate::resolve_undo::ResolveUndoRecord;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(&git_dir).expect("mkdir .git");
+        let index_path = git_dir.join("index");
+
+        let mut cfg = ConfigSet::new();
+        cfg.set_in_memory("core.splitIndex", "true");
+        cfg.set_in_memory("splitIndex.maxPercentChange", "100");
+
+        let oid = HashAlgo::Sha1
+            .hash_object(ObjectKind::Blob, b"content")
+            .expect("hash");
+
+        let mut index = Index::empty(2);
+        index.add_or_replace(sample_entry("in/a", 1));
+        index.add_or_replace(sample_entry("out/b", 2));
+
+        let mut reuc = BTreeMap::new();
+        reuc.insert(
+            b"out/b".to_vec(),
+            ResolveUndoRecord {
+                modes: [
+                    Some(FileMode::RegularFile),
+                    Some(FileMode::RegularFile),
+                    Some(FileMode::RegularFile),
+                ],
+                oids: [Some(oid.clone()), Some(oid.clone()), Some(oid)],
+            },
+        );
+        index.resolve_undo = Some(reuc.clone());
+
+        let file = IndexFile::new(&index_path, HashAlgo::Sha1);
+        let mut lock = file.begin_update().expect("begin_update");
+        file.commit_update_with_config(&mut lock, &mut index, false, &cfg)
+            .expect("commit_update_with_config");
+
+        let reloaded = file
+            .load(&IndexLoadOptions::default())
+            .expect("reload split index");
+        assert!(reloaded.split_link.is_some(), "expected split index");
+        assert_eq!(reloaded.resolve_undo, Some(reuc));
+    }
 }
