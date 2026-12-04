@@ -1096,20 +1096,64 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn object_id_refspec_carries_oid() {
-        let oid = ObjectId::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let sha1 = ObjectId::from_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let sha256 =
+            ObjectId::from_hex("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .unwrap();
         let refs: Vec<(String, ObjectId)> = vec![];
+
         let plan = FetchRefspecPlan::resolve(
             &FetchRefspecInput {
-                user_refspecs: vec![format!("{oid}:refs/heads/imported")],
+                user_refspecs: vec![
+                    format!("{sha1}:refs/heads/imported"),
+                    format!("{sha256}:"),
+                    format!("+{sha256}:refs/heads/imported-256"),
+                ],
                 ..Default::default()
             },
             adv(&refs),
         )
         .unwrap();
+
+        let FetchRefspecPlan::Mixed { explicit, .. } = &plan else {
+            panic!("expected Mixed plan for explicit object id refspecs");
+        };
+        assert_eq!(explicit.len(), 3);
+        assert_eq!(explicit[0].source_kind, FetchRefspecSourceKind::ObjectId);
+        assert_eq!(explicit[0].oid, Some(sha1));
+        assert_eq!(
+            explicit[0].local_ref.as_deref(),
+            Some("refs/heads/imported")
+        );
+        assert!(!explicit[0].force);
+
+        assert_eq!(explicit[1].source_kind, FetchRefspecSourceKind::ObjectId);
+        assert_eq!(explicit[1].oid, Some(sha256));
+        assert_eq!(explicit[1].local_ref, None);
+        assert!(!explicit[1].force);
+
+        assert_eq!(explicit[2].source_kind, FetchRefspecSourceKind::ObjectId);
+        assert_eq!(explicit[2].oid, Some(sha256));
+        assert_eq!(
+            explicit[2].local_ref.as_deref(),
+            Some("refs/heads/imported-256")
+        );
+        assert!(explicit[2].force);
+
         let matched = matched_from_plan(&plan, adv(&refs));
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].oid, oid);
+        assert_eq!(matched.len(), 3);
+        assert_eq!(matched[0].oid, sha1);
+        assert_eq!(matched[0].local_ref.as_deref(), Some("refs/heads/imported"));
+        assert_eq!(matched[1].oid, sha256);
+        assert_eq!(matched[1].local_ref, None);
+        assert_eq!(matched[2].oid, sha256);
+        assert_eq!(
+            matched[2].local_ref.as_deref(),
+            Some("refs/heads/imported-256")
+        );
+        assert!(matched[2].force);
     }
 
     #[test]
