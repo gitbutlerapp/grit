@@ -2403,6 +2403,12 @@ pub(crate) fn pathspec_may_match_directory_with_globals(
         path.len() > dir.len() && path.as_bytes()[dir.len()] == b'/' && path.starts_with(dir)
     };
     pathspecs.iter().any(|spec| {
+        let uses_elem_magic = spec.starts_with(':') && !globals.literal_pathspecs;
+        if uses_elem_magic {
+            return crate::pathspec::pathspec_wants_descent_into_tree_with_globals(
+                spec, rel_dir, globals,
+            );
+        }
         if crate::pathspec::simple_length(spec) < spec.len() && !globals.literal_pathspecs {
             return true;
         }
@@ -3549,13 +3555,21 @@ mod pathspec_prune_tests {
     use super::pathspec_may_match_directory_with_globals;
     use crate::pathspec::PathspecGlobalFlags;
 
-    /// Directory prune without the literal fast path: every spec also goes through
-    /// [`crate::pathspec::pathspec_matches`].
-    fn may_match_via_full_matcher(rel_dir: &str, spec: &str) -> bool {
+    /// Expected directory-prune result: element magic follows tree-walk descent rules;
+    /// plain pathspecs use prefix checks and [`crate::pathspec::pathspec_matches`].
+    fn may_match_via_full_matcher(rel_dir: &str, spec: &str, globals: PathspecGlobalFlags) -> bool {
         let rel_dir = rel_dir.trim_end_matches('/');
+        if rel_dir.is_empty() {
+            return true;
+        }
+        let uses_elem_magic = spec.starts_with(':') && !globals.literal_pathspecs;
+        if uses_elem_magic {
+            return crate::pathspec::pathspec_wants_descent_into_tree_with_globals(
+                spec, rel_dir, globals,
+            );
+        }
         let spec_norm = spec.trim_end_matches('/');
-        rel_dir.is_empty()
-            || crate::pathspec::has_glob_chars(spec)
+        crate::pathspec::has_glob_chars(spec)
             || spec_norm == rel_dir
             || spec_norm.starts_with(&format!("{rel_dir}/"))
             || rel_dir.starts_with(&format!("{spec_norm}/"))
@@ -3605,7 +3619,7 @@ mod pathspec_prune_tests {
                         &[spec.to_owned()],
                         PathspecGlobalFlags::default(),
                     ),
-                    may_match_via_full_matcher(dir, spec),
+                    may_match_via_full_matcher(dir, spec, PathspecGlobalFlags::default()),
                     "spec {spec:?} dir {dir:?}"
                 );
             }
@@ -3625,6 +3639,33 @@ mod pathspec_prune_tests {
         ));
         assert!(!pathspec_may_match_directory_with_globals(
             "d42/g", &many, globals
+        ));
+    }
+
+    #[test]
+    fn top_literal_pathspec_enters_parent_directory() {
+        let globals = PathspecGlobalFlags::default();
+        let spec = ":(top,literal)dir/a.txt".to_owned();
+        assert!(pathspec_may_match_directory_with_globals(
+            "dir",
+            &[spec.clone()],
+            globals,
+        ));
+        assert!(!pathspec_may_match_directory_with_globals(
+            "other",
+            &[spec],
+            globals,
+        ));
+    }
+
+    #[test]
+    fn literal_magic_star_does_not_prune_every_directory() {
+        let globals = PathspecGlobalFlags::default();
+        let spec = ":(literal)a*".to_owned();
+        assert!(!pathspec_may_match_directory_with_globals(
+            "unrelated",
+            &[spec],
+            globals,
         ));
     }
 }

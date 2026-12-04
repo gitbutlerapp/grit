@@ -2869,6 +2869,105 @@ mod tests {
     }
 
     #[test]
+    fn stage_on_top_literal_pathspec_stages_nested_untracked() {
+        use crate::progress::CancelToken;
+        use std::process::Command;
+
+        fn stage_literal_nested(repo: &Repository, spec: &str) -> Index {
+            let mut index = Index::new();
+            let opts = StageOptions {
+                pathspecs: vec![spec.to_owned()],
+                pathspec_sources: vec![spec.to_owned()],
+                ..StageOptions::default()
+            };
+            repo.index()
+                .stage_on(&mut index, &opts, &mut NullProgress, &CancelToken::never())
+                .unwrap_or_else(|e| panic!("stage_on {spec:?}: {e:?}"));
+            index
+        }
+
+        for show_untracked in [None, Some("all")] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let git = root.join(".git");
+            let config = match show_untracked {
+                None => "[core]\n\trepositoryformatversion = 0\n\tbare = false\n".to_owned(),
+                Some(value) => format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[status]\n\tshowUntrackedFiles = {value}\n"
+                ),
+            };
+            fs::create_dir_all(git.join("objects")).unwrap();
+            fs::create_dir_all(git.join("refs/heads")).unwrap();
+            fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(git.join("config"), config).unwrap();
+            let repo =
+                Repository::open(&git, &RepositoryOptions::empty().with_work_tree(root)).unwrap();
+
+            fs::create_dir_all(root.join("dir")).unwrap();
+            fs::write(root.join("dir/a.txt"), b"hello\n").unwrap();
+            fs::write(root.join("dir/aX.txt"), b"wildcard-name\n").unwrap();
+            fs::write(root.join("dir/a*.txt"), b"star-in-name\n").unwrap();
+
+            let index = stage_literal_nested(&repo, ":(top,literal)dir/a.txt");
+            assert!(
+                index.get(b"dir/a.txt", 0).is_some(),
+                "showUntrackedFiles={show_untracked:?}"
+            );
+            assert!(
+                index.get(b"dir/aX.txt", 0).is_none(),
+                "showUntrackedFiles={show_untracked:?}"
+            );
+
+            let index = stage_literal_nested(&repo, ":(top,literal)dir/a*.txt");
+            assert!(
+                index.get(b"dir/a*.txt", 0).is_some(),
+                "showUntrackedFiles={show_untracked:?}"
+            );
+            assert!(
+                index.get(b"dir/aX.txt", 0).is_none(),
+                "showUntrackedFiles={show_untracked:?}"
+            );
+        }
+
+        if Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let repo = init_repo(root);
+            fs::create_dir_all(root.join("dir")).unwrap();
+            fs::write(root.join("dir/a.txt"), b"hello\n").unwrap();
+
+            let mut index = stage_literal_nested(&repo, ":(top,literal)dir/a.txt");
+            repo.write_index(&mut index).unwrap();
+
+            let git_add = Command::new("git")
+                .args(["add", "--", ":(top,literal)dir/a.txt"])
+                .current_dir(root)
+                .output()
+                .expect("git add");
+            assert!(
+                git_add.status.success(),
+                "{}",
+                String::from_utf8_lossy(&git_add.stderr)
+            );
+            let cached = Command::new("git")
+                .args(["diff", "--cached", "--name-only"])
+                .current_dir(root)
+                .output()
+                .expect("git diff --cached");
+            assert!(cached.status.success());
+            let names = String::from_utf8_lossy(&cached.stdout);
+            assert!(
+                names.lines().any(|l| l == "dir/a.txt"),
+                "git cached names:\n{names}"
+            );
+        }
+    }
+
+    #[test]
     fn stage_untracked_pathspec_does_not_stage_unrelated_tracked_modifications() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();

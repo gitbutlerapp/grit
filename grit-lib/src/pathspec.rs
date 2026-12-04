@@ -1154,10 +1154,19 @@ pub(crate) fn pathspec_entry_is_relevant(path: &str, is_tree: bool, specs: &[Str
 /// Exclude-only patterns never trigger descent alone.
 #[must_use]
 pub fn pathspec_wants_descent_into_tree(spec: &str, full_name: &str) -> bool {
+    pathspec_wants_descent_into_tree_with_globals(spec, full_name, PathspecGlobalFlags::default())
+}
+
+/// [`pathspec_wants_descent_into_tree`] with explicit global pathspec flags.
+#[must_use]
+pub(crate) fn pathspec_wants_descent_into_tree_with_globals(
+    spec: &str,
+    full_name: &str,
+    globals: PathspecGlobalFlags,
+) -> bool {
     if pathspec_is_exclude(spec) {
         return false;
     }
-    let globals = PathspecGlobalFlags::default();
     let (elem_magic, raw_pattern) = parse_element_magic(spec, globals);
     let magic = combine_magic(elem_magic, globals);
     if magic.exclude {
