@@ -333,7 +333,7 @@ Top-level modules match `grep -E '^pub mod grit_lib::[a-z_0-9]+$' grit-lib/publi
 | `state` | 142 | 52 | 0 | 0 | 0 |
 | `status` | 353 | 6 | 1 | 0 | 1 |
 | `tree_sha256` | 288 | 12 | 2 | 2 | 0 |
-| `worktree` | 1,239 | 129 | 12 | 10 | 3 |
+| `worktree` | 1,239 | 130 | 12 | 10 | 3 |
 
 ### `Repository` handle accessors
 
