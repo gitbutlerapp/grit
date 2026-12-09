@@ -64,69 +64,59 @@ pub(crate) fn utf8_bytes_to_worktree_latin1(utf8: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Find the offset of the first byte that is not part of a strictly valid UTF-8
-/// sequence, mirroring Git's `find_invalid_utf8` (commit.c).
+/// sequence, with the same rules as Git's `find_invalid_utf8` (commit.c).
 ///
 /// This is stricter than [`core::str::from_utf8`]: in addition to rejecting
 /// malformed/overlong sequences and surrogates, it also rejects the Unicode
 /// non-characters `U+xxFFFE`, `U+xxFFFF`, and the range `U+FDD0..=U+FDEF`, which
 /// Rust's standard library accepts. Returns `None` when the whole buffer is valid.
+///
+/// Diffs call this on every blob side, so it leans on the standard library's
+/// validator and only decodes the few characters that could be non-characters.
 #[must_use]
 pub fn find_invalid_utf8(buf: &[u8]) -> Option<usize> {
-    const MAX_CODEPOINT: [u32; 4] = [0x7f, 0x7ff, 0xffff, 0x10ffff];
-    let mut i = 0usize;
-    while i < buf.len() {
-        let c = buf[i];
-        let bad_offset = i;
-        i += 1;
-        // Simple US-ASCII? No worries.
-        if c < 0x80 {
-            continue;
+    let (valid, malformed_at) = match std::str::from_utf8(buf) {
+        Ok(text) => (text, None),
+        Err(err) => {
+            let end = err.valid_up_to();
+            let prefix = buf.get(..end).unwrap_or_default();
+            (std::str::from_utf8(prefix).unwrap_or_default(), Some(end))
         }
-        // Count how many more high bits are set: that's how many more bytes
-        // this sequence should have.
-        let mut bytes = 0usize;
-        let mut cc = c;
-        while cc & 0x40 != 0 {
-            cc <<= 1;
-            bytes += 1;
+    };
+    first_noncharacter(valid).or(malformed_at)
+}
+
+/// Byte offset of the first Unicode non-character in `text`.
+///
+/// Every non-character (`U+FDD0..=U+FDEF` and `U+xxFFFE`/`U+xxFFFF` in any plane) is
+/// encoded with a lead byte of `0xEF` or above, so only characters starting with such a
+/// byte are decoded.
+pub(crate) fn first_noncharacter(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while let Some(at) = find_byte_at_least(bytes, pos, 0xEF) {
+        let ch = text.get(at..)?.chars().next()?;
+        let cp = u32::from(ch);
+        if cp & 0xFFFE == 0xFFFE || (0xFDD0..=0xFDEF).contains(&cp) {
+            return Some(at);
         }
-        // Must be between 1 and 3 more bytes.
-        if !(1..=3).contains(&bytes) {
-            return Some(bad_offset);
+        pos = at + ch.len_utf8();
+    }
+    None
+}
+
+/// Offset of the first byte `>= min` in `bytes[from..]`.
+///
+/// Scans fixed-size blocks with a branch-free maximum so the compiler can vectorize the
+/// common case of a block with no such byte.
+fn find_byte_at_least(bytes: &[u8], from: usize, min: u8) -> Option<usize> {
+    const BLOCK: usize = 64;
+    let mut base = from;
+    for block in bytes.get(from..)?.chunks(BLOCK) {
+        if block.iter().fold(0u8, |acc, &b| acc.max(b)) >= min {
+            return block.iter().position(|&b| b >= min).map(|p| base + p);
         }
-        // Do we have that many bytes?
-        if buf.len() - i < bytes {
-            return Some(bad_offset);
-        }
-        let mut codepoint = (u32::from(cc) & 0x7f) >> bytes;
-        let min_val = MAX_CODEPOINT[bytes - 1] + 1;
-        let max_val = MAX_CODEPOINT[bytes];
-        // Verify that they are good continuation bytes.
-        for _ in 0..bytes {
-            let b = buf[i];
-            codepoint = (codepoint << 6) | (u32::from(b) & 0x3f);
-            if b & 0xc0 != 0x80 {
-                return Some(bad_offset);
-            }
-            i += 1;
-        }
-        if codepoint < min_val || codepoint > max_val {
-            return Some(bad_offset);
-        }
-        // Reject the UTF-16 surrogate block (U+D800..=U+DFFF): it has no
-        // legal UTF-8 encoding.
-        if codepoint & 0x1f_f800 == 0xd800 {
-            return Some(bad_offset);
-        }
-        // The last two code points of every plane (..FFFE and ..FFFF) are
-        // permanent non-characters.
-        if codepoint & 0xfffe == 0xfffe {
-            return Some(bad_offset);
-        }
-        // So is anything in the range U+FDD0..=U+FDEF.
-        if (0xfdd0..=0xfdef).contains(&codepoint) {
-            return Some(bad_offset);
-        }
+        base += block.len();
     }
     None
 }
@@ -295,6 +285,108 @@ mod tests {
         // U+FDD0 (in the U+FDD0..=U+FDEF non-character block): EF B7 90.
         assert!(core::str::from_utf8(b"\xef\xb7\x90").is_ok());
         assert!(!is_strict_utf8(b"\xef\xb7\x90"));
+    }
+
+    /// Straightforward per-character decoder written from the UTF-8 definition plus
+    /// Git's non-character rule; the fast path must agree with it on every input.
+    fn reference_find_invalid_utf8(buf: &[u8]) -> Option<usize> {
+        let mut i = 0usize;
+        while i < buf.len() {
+            let lead = buf[i];
+            let (len, min, mut cp) = match lead {
+                0x00..=0x7F => {
+                    i += 1;
+                    continue;
+                }
+                0xC0..=0xDF => (2, 0x80, u32::from(lead & 0x1F)),
+                0xE0..=0xEF => (3, 0x800, u32::from(lead & 0x0F)),
+                0xF0..=0xF7 => (4, 0x1_0000, u32::from(lead & 0x07)),
+                _ => return Some(i),
+            };
+            let Some(tail) = buf.get(i + 1..i + len) else {
+                return Some(i);
+            };
+            for &b in tail {
+                if b & 0xC0 != 0x80 {
+                    return Some(i);
+                }
+                cp = (cp << 6) | u32::from(b & 0x3F);
+            }
+            let noncharacter = cp & 0xFFFE == 0xFFFE || (0xFDD0..=0xFDEF).contains(&cp);
+            if cp < min || cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) || noncharacter {
+                return Some(i);
+            }
+            i += len;
+        }
+        None
+    }
+
+    fn assert_matches_reference(buf: &[u8]) {
+        assert_eq!(
+            find_invalid_utf8(buf),
+            reference_find_invalid_utf8(buf),
+            "input {buf:02x?}"
+        );
+    }
+
+    #[test]
+    fn strict_utf8_matches_reference_for_every_short_sequence() {
+        for a in 0..=255u8 {
+            assert_matches_reference(&[a]);
+            for b in 0..=255u8 {
+                assert_matches_reference(&[a, b]);
+                if a >= 0xE0 {
+                    for c in 0..=255u8 {
+                        assert_matches_reference(&[a, b, c]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_utf8_matches_reference_for_four_byte_sequences() {
+        let tails = [
+            0x00, 0x7F, 0x80, 0x8F, 0x90, 0xAF, 0xB7, 0xBE, 0xBF, 0xC0, 0xFF,
+        ];
+        for lead in 0xF0..=0xFFu8 {
+            for second in 0..=255u8 {
+                for &third in &tails {
+                    for &fourth in &tails {
+                        assert_matches_reference(&[lead, second, third, fourth]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_utf8_reports_offsets_inside_long_buffers() {
+        let filler = "fn main() { println!(\"héllo\"); }\n".repeat(20);
+        let bad: [&[u8]; 6] = [
+            b"\xef\xbf\xbe",
+            b"\xef\xb7\xaf",
+            b"\xf0\x9f\xbf\xbf",
+            b"\xed\xa0\x80",
+            b"\xff",
+            b"\xe2\x82",
+        ];
+        for insert in bad {
+            for split in [0, 1, 63, 64, 65, filler.len()] {
+                let mut buf = filler.as_bytes()[..split].to_vec();
+                buf.extend_from_slice(insert);
+                buf.extend_from_slice(&filler.as_bytes()[split..]);
+                assert_eq!(find_invalid_utf8(&buf), Some(split), "insert {insert:02x?}");
+                assert_matches_reference(&buf);
+            }
+        }
+        // Valid characters with high lead bytes on either side of a block boundary.
+        let mut buf = "a".repeat(62).into_bytes();
+        buf.extend_from_slice("\u{FFFD}\u{1F600}\u{FDCF}\u{FDF0}".as_bytes());
+        assert_eq!(find_invalid_utf8(&buf), None);
+        assert_matches_reference(&buf);
+        // A non-character before a malformed byte is reported first.
+        assert_eq!(find_invalid_utf8(b"ab\xef\xbf\xbfcd\xff"), Some(2));
     }
 
     #[test]

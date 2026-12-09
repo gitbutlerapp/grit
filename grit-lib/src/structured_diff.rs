@@ -168,42 +168,41 @@ impl<'a> TextLines<'a> {
     }
 }
 
-/// Whether a blob diff must use Latin-1 identity on both sides (Git byte-oriented patch path).
-#[must_use]
-pub(crate) fn byte_oriented_blob_diff(old: &[u8], new: &[u8]) -> bool {
-    !crate::commit_encoding::is_strict_utf8(old) || !crate::commit_encoding::is_strict_utf8(new)
-}
-
-/// Decode one blob for diffing when the paired side is unknown (valid UTF-8 borrowed).
-pub(crate) fn text_bytes_for_diff(data: &[u8]) -> Cow<'_, str> {
-    if data.is_empty() {
-        return Cow::Borrowed("");
-    }
-    match std::str::from_utf8(data) {
-        Ok(text) => Cow::Borrowed(text),
-        Err(_) => Cow::Owned(crate::commit_encoding::decode_latin1(data)),
-    }
+/// `data` as text when Git treats it as UTF-8 (see [`crate::commit_encoding::is_strict_utf8`]).
+fn strict_utf8_text(data: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(data).ok()?;
+    crate::commit_encoding::first_noncharacter(text)
+        .is_none()
+        .then_some(text)
 }
 
 /// Decode both blob sides for line diffing, matching `write_patch_unified_body_from_bytes`.
+///
+/// Both sides borrow the blob bytes when each is strict UTF-8; when either is not, both
+/// decode as Latin-1 so distinct bytes stay distinct lines. Line stats run this on every
+/// changed file, so the common UTF-8 case must not copy.
 #[must_use]
-pub(crate) fn text_bytes_for_diff_paired(old: &[u8], new: &[u8]) -> (String, String) {
-    if byte_oriented_blob_diff(old, new) {
-        (
-            crate::commit_encoding::decode_latin1(old),
-            crate::commit_encoding::decode_latin1(new),
-        )
-    } else {
-        (
-            text_bytes_for_diff(old).into_owned(),
-            text_bytes_for_diff(new).into_owned(),
-        )
+pub(crate) fn text_bytes_for_diff_paired<'o, 'n>(
+    old: &'o [u8],
+    new: &'n [u8],
+) -> (Cow<'o, str>, Cow<'n, str>) {
+    if let Some(old_text) = strict_utf8_text(old) {
+        if let Some(new_text) = strict_utf8_text(new) {
+            return (Cow::Borrowed(old_text), Cow::Borrowed(new_text));
+        }
     }
+    (
+        Cow::Owned(crate::commit_encoding::decode_latin1(old)),
+        Cow::Owned(crate::commit_encoding::decode_latin1(new)),
+    )
 }
 
-/// Decode paired sides for structured diffs and line stats.
+/// Decode paired sides for structured diffs and line stats (see [`text_bytes_for_diff_paired`]).
 #[must_use]
-pub(crate) fn side_texts_for_diff(old: &SideBytes, new: &SideBytes) -> (String, String) {
+pub(crate) fn side_texts_for_diff<'o, 'n>(
+    old: &'o SideBytes,
+    new: &'n SideBytes,
+) -> (Cow<'o, str>, Cow<'n, str>) {
     text_bytes_for_diff_paired(&old.data, &new.data)
 }
 
@@ -994,6 +993,33 @@ mod tests {
             .expect("added line");
         assert_eq!(del.segments[0].text, replacement);
         assert_eq!(add.segments[0].text, replacement);
+    }
+
+    #[test]
+    fn paired_text_borrows_both_sides_when_both_are_strict_utf8() {
+        let old = "caf\u{e9}\nline\n".as_bytes();
+        let new = "caf\u{e9}\nline two\n".as_bytes();
+        let (old_text, new_text) = text_bytes_for_diff_paired(old, new);
+        assert!(matches!(old_text, Cow::Borrowed(_)), "old side was copied");
+        assert!(matches!(new_text, Cow::Borrowed(_)), "new side was copied");
+        assert_eq!(old_text, "caf\u{e9}\nline\n");
+        assert_eq!(new_text, "caf\u{e9}\nline two\n");
+
+        let (empty_old, empty_new) = text_bytes_for_diff_paired(b"", b"");
+        assert!(matches!(empty_old, Cow::Borrowed("")));
+        assert!(matches!(empty_new, Cow::Borrowed("")));
+    }
+
+    #[test]
+    fn paired_text_decodes_both_sides_as_latin1_when_either_is_not_strict_utf8() {
+        // Invalid UTF-8 on the new side only.
+        let (old_text, new_text) = text_bytes_for_diff_paired(b"\xc3\xa9\n", b"\xff\n");
+        assert_eq!(old_text, "\u{c3}\u{a9}\n");
+        assert_eq!(new_text, "\u{ff}\n");
+        // A non-character is valid for Rust but not for Git: still byte-oriented.
+        let (old_text, new_text) = text_bytes_for_diff_paired(b"\xef\xbf\xbe\n", b"x\n");
+        assert_eq!(old_text, "\u{ef}\u{bf}\u{be}\n");
+        assert_eq!(new_text, "x\n");
     }
 
     #[test]
