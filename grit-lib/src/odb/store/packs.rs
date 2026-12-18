@@ -108,13 +108,36 @@ impl PackedObjects {
     /// Propagates pack directory enumeration failures.
     pub fn contains_filtered(&self, oid: &ObjectId, filter: PackFilter) -> Result<bool> {
         self.with_pack(|objects_dir| {
-            for idx in filtered_indexes(objects_dir, filter)? {
-                if idx.contains(oid)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            let indexes = live_filtered_indexes(objects_dir, filter)?;
+            contains_on_live_indexes(&indexes, oid)
         })
+    }
+
+    /// Pack indexes matching `filter` whose `.pack` files exist on disk.
+    ///
+    /// Each distinct pack path is `is_file()`-checked at most once.
+    ///
+    /// # Errors
+    ///
+    /// Propagates pack directory enumeration failures.
+    pub(crate) fn live_filtered_pack_indexes(
+        &self,
+        filter: PackFilter,
+    ) -> Result<Vec<Arc<PackIndex>>> {
+        self.with_pack(|objects_dir| live_filtered_indexes(objects_dir, filter))
+    }
+
+    /// Whether `oid` is named in any of `indexes` (no pack-path existence probes).
+    ///
+    /// # Errors
+    ///
+    /// Propagates pack index lookup failures.
+    pub(crate) fn oid_in_live_indexes(
+        &self,
+        indexes: &[Arc<PackIndex>],
+        oid: &ObjectId,
+    ) -> Result<bool> {
+        contains_on_live_indexes(indexes, oid)
     }
 
     /// Invoke `f` for each object id stored in a promisor-marked pack index.
@@ -399,6 +422,53 @@ fn filtered_indexes(
             (filter.include_promisor || !idx.is_promisor) && (filter.include_cruft || !idx.is_cruft)
         })
         .collect())
+}
+
+fn live_filtered_indexes(
+    objects_dir: &std::path::Path,
+    filter: PackFilter,
+) -> Result<Vec<Arc<PackIndex>>> {
+    let indexes = filtered_indexes(objects_dir, filter)?;
+    Ok(indexes_with_live_pack_files(&indexes))
+}
+
+fn indexes_with_live_pack_files(indexes: &[Arc<PackIndex>]) -> Vec<Arc<PackIndex>> {
+    use std::collections::HashMap;
+    let mut pack_exists = HashMap::new();
+    indexes
+        .iter()
+        .filter(|idx| {
+            *pack_exists.entry(idx.pack_path.clone()).or_insert_with(|| {
+                #[cfg(test)]
+                LIVE_PACK_PATH_STAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                idx.pack_path.is_file()
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) static LIVE_PACK_PATH_STAT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_reset_live_pack_path_stat_count() {
+    LIVE_PACK_PATH_STAT_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn test_live_pack_path_stat_count() -> usize {
+    LIVE_PACK_PATH_STAT_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn contains_on_live_indexes(indexes: &[Arc<PackIndex>], oid: &ObjectId) -> Result<bool> {
+    for idx in indexes {
+        if idx.contains(oid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn collect_prefix_from_index(
@@ -715,5 +785,54 @@ mod tests {
         stream[last] ^= 0xff;
         let err = read_all(whole(&stream, data.len() as u64)).expect_err("adler mismatch");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    }
+
+    #[test]
+    fn contains_many_stats_each_pack_path_once_not_per_absent_oid() {
+        use crate::odb::Odb;
+        use crate::pack::{clear_pack_cache, pack_cache_test_guard};
+
+        let _guard = pack_cache_test_guard();
+        clear_pack_cache();
+        test_reset_live_pack_path_stat_count();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = tempfile::tempdir().expect("source");
+        let source_odb = Odb::new(source.path());
+        let packed: Vec<ObjectId> = (0..2)
+            .map(|i| {
+                source_odb
+                    .write(ObjectKind::Blob, format!("packed-{i}").as_bytes())
+                    .expect("write")
+            })
+            .collect();
+        let odb = Odb::new(dir.path());
+        for chunk in packed.chunks(1) {
+            let pack = crate::pack_objects::build_pack_from_send_list(
+                &source_odb,
+                chunk,
+                &std::collections::HashSet::new(),
+                &crate::pack_objects::PackBuildOptions::default(),
+                &std::collections::HashMap::new(),
+            )
+            .expect("pack");
+            crate::index_pack::install_pack_bytes(pack, &Odb::new(dir.path()), &Default::default())
+                .expect("install");
+        }
+        let absent: Vec<ObjectId> = (0..64)
+            .map(|i| {
+                HashAlgo::Sha1
+                    .hash_object(ObjectKind::Blob, format!("absent-{i}").as_bytes())
+                    .expect("hash")
+            })
+            .collect();
+        let answers = odb.contains_many(&absent).expect("contains_many");
+        assert!(answers.iter().all(|&hit| !hit));
+        let stats = test_live_pack_path_stat_count();
+        assert!(
+            stats <= 4,
+            "batch contains must not is_file() every pack for every absent oid (got {stats})"
+        );
+        assert!(stats >= 2, "expected at least one stat per distinct pack");
     }
 }

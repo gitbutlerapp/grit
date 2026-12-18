@@ -203,7 +203,7 @@ impl FilesSource {
     }
 
     fn midx_read_should_fallback_to_packs(err: &Error) -> bool {
-        err.is_damaged_object()
+        err.is_damaged_object() || err.is_missing_pack_file()
     }
 
     fn try_read_object_into(
@@ -540,21 +540,67 @@ impl ObjectStore for FilesSource {
 
     fn contains_many(&self, oids: &[ObjectId]) -> Result<Vec<bool>> {
         // Batches are mostly packed objects (cached trees, unchanged tree members), so
-        // the loaded pack indexes answer first and only misses pay a loose-path stat. A
-        // pack failure falls through to `contains`, which reports it as a single probe would.
+        // the loaded pack indexes answer first and only misses pay a loose-path stat.
         let filter = super::PackFilter {
             include_promisor: true,
             include_cruft: true,
         };
-        let probe = || {
-            oids.iter()
-                .map(|oid| {
-                    if self.packs.contains_filtered(oid, filter).unwrap_or(false) {
-                        return Ok(true);
+        let probe = || -> Result<Vec<bool>> {
+            let all_indexes = pack::read_local_pack_indexes_cached(&self.objects_dir)?;
+            let pack_dir_empty =
+                all_indexes.is_empty() && !pack_directory_has_index_files(&self.objects_dir);
+
+            let mut live = self.packs.live_filtered_pack_indexes(filter)?;
+            let mut out = vec![false; oids.len()];
+            let mut pending = Vec::new();
+
+            for (i, oid) in oids.iter().enumerate() {
+                if empty_tree_oid_matches(self.hash_algo(), oid) {
+                    out[i] = true;
+                    continue;
+                }
+                if self.loose.object_path(oid).is_file() {
+                    out[i] = true;
+                    continue;
+                }
+                if pack_dir_empty {
+                    pending.push(i);
+                    continue;
+                }
+                if self.packs.oid_in_live_indexes(&live, oid)? {
+                    out[i] = true;
+                } else {
+                    pending.push(i);
+                }
+            }
+
+            if !pending.is_empty()
+                && !pack_dir_empty
+                && pack::reprepare_pack_directory_on_miss(&self.objects_dir)?
+            {
+                live = self.packs.live_filtered_pack_indexes(filter)?;
+                let mut still = Vec::new();
+                for &i in &pending {
+                    if self.packs.oid_in_live_indexes(&live, &oids[i])? {
+                        out[i] = true;
+                    } else {
+                        still.push(i);
                     }
-                    self.contains(oid)
-                })
-                .collect()
+                }
+                pending = still;
+            }
+
+            if self.midx_tip_listing_for_exists && self.use_midx {
+                for &i in &pending {
+                    match midx_oid_listed_in_tip(&self.objects_dir, &oids[i]) {
+                        Ok(Some(true)) => out[i] = true,
+                        Ok(Some(false)) | Ok(None) => {}
+                        Err(_) => {}
+                    }
+                }
+            }
+
+            Ok(out)
         };
         self.with_pack_access(probe)
     }

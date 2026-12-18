@@ -1816,6 +1816,12 @@ impl Error {
         }
     }
 
+    /// Pack byte loads return this when the index names a `.pack` path that no longer exists.
+    #[must_use]
+    pub(crate) fn is_missing_pack_file(&self) -> bool {
+        matches!(self, Self::Io(err) if err.kind() == std::io::ErrorKind::NotFound)
+    }
+
     pub(crate) fn is_object_read_wrap_source(&self) -> bool {
         match self {
             Self::Io(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => true,

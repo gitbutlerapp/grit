@@ -580,6 +580,7 @@ pub(crate) mod pack_cache {
         match reader.read_object(oid) {
             Ok(obj) => Ok(Some(obj)),
             Err(Error::Object(ObjectError::NotFound { .. })) => Ok(None),
+            Err(err) if err.is_missing_pack_file() => Ok(None),
             Err(err) => Err(super::wrap_pack_cache_read_err(
                 objects_dir,
                 reader.idx.as_ref(),
@@ -607,6 +608,7 @@ pub(crate) mod pack_cache {
         match reader.read_object_unless_whole_larger(oid, limit) {
             Ok(read) => Ok(Some(read)),
             Err(Error::Object(ObjectError::NotFound { .. })) => Ok(None),
+            Err(err) if err.is_missing_pack_file() => Ok(None),
             Err(err) => Err(super::wrap_pack_cache_read_err(
                 objects_dir,
                 reader.idx.as_ref(),
@@ -649,6 +651,7 @@ pub(crate) mod pack_cache {
         match reader.read_object_into_with_delta_policy(oid, populate_delta_lru, buf) {
             Ok(kind) => Ok(Some(kind)),
             Err(Error::Object(ObjectError::NotFound { .. })) => Ok(None),
+            Err(err) if err.is_missing_pack_file() => Ok(None),
             Err(err) => Err(super::wrap_pack_cache_read_err(
                 objects_dir,
                 reader.idx.as_ref(),
@@ -836,7 +839,7 @@ pub(crate) mod pack_cache {
         match super::read_object_from_pack_at_offset(&idx, offset) {
             Ok(obj) => Ok(Some(obj)),
             Err(Error::Object(ObjectError::NotFound { .. })) => Ok(None),
-            Err(err) if err.is_object_read_wrap_source() => Ok(None),
+            Err(err) if err.is_object_read_wrap_source() || err.is_missing_pack_file() => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -856,7 +859,7 @@ pub(crate) mod pack_cache {
         match super::read_object_at_depth_into(&idx, offset, 0, populate_delta_lru, buf) {
             Ok(kind) => Ok(Some(kind)),
             Err(Error::Object(ObjectError::NotFound { .. })) => Ok(None),
-            Err(err) if err.is_object_read_wrap_source() => Ok(None),
+            Err(err) if err.is_object_read_wrap_source() || err.is_missing_pack_file() => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -874,6 +877,7 @@ pub(crate) mod pack_cache {
         match super::read_object_info_from_pack_at_offset(&idx, offset) {
             Ok(info) => Ok(Some(info)),
             Err(Error::Object(ObjectError::NotFound { .. })) => Ok(None),
+            Err(err) if err.is_missing_pack_file() => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -2451,6 +2455,12 @@ pub fn read_local_pack_indexes_cached(objects_dir: &Path) -> Result<Vec<Arc<Pack
 ///
 /// Called when an object was not found in loose storage or any known pack; returns
 /// `true` when the listing was refreshed so the caller can retry once.
+///
+/// Rescans `objects_dir/pack/` once when a lookup misses after packs changed on disk.
+///
+/// This runs when an object is not found in the cached listing, and also after a
+/// vanished `.pack` file makes every index hit for that OID a miss (concurrent
+/// repack replacing packs).
 ///
 /// # Errors
 ///
@@ -6181,6 +6191,10 @@ fn pack_indexes_for_lookup(
 /// still satisfies the read (t5303 pack-corruption-resilience). Only when every
 /// pack that names `oid` fails to produce it do we surface the last error.
 ///
+/// When a pack index names a `.pack` file that was removed (for example after
+/// `git repack -a -d`), that index entry is treated as a miss: the listing is
+/// rescanned once via [`reprepare_pack_directory_on_miss`] and the lookup retried.
+///
 /// # Errors
 ///
 /// Returns [`crate::error::ObjectError::NotFound`] if no pack contains the OID.
@@ -6264,6 +6278,7 @@ pub(crate) fn try_read_object_info_from_packs_with_options(
                 return Ok(info);
             }
             Err(Error::Object(ObjectError::NotFound { .. })) => {}
+            Err(err) if err.is_missing_pack_file() => {}
             Err(err) => last_err = Some(err),
         }
     }
@@ -6310,6 +6325,7 @@ pub(crate) fn try_read_object_from_packs_with_options(
                     err,
                 });
             }
+            Err(err) if err.is_missing_pack_file() => {}
             Err(err) => last_err = Some(err),
         }
     }
@@ -6367,6 +6383,7 @@ pub(crate) fn try_read_object_from_packs_with_options_into(
                     err,
                 });
             }
+            Err(err) if err.is_missing_pack_file() => {}
             Err(err) => last_err = Some(err),
         }
     }
@@ -6975,8 +6992,12 @@ pub(crate) fn locate_packed_whole_object(
         let Some(entry_offset) = idx.find_offset(oid)? else {
             continue;
         };
+        let pack = match read_pack_bytes_cached(&idx.pack_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.is_missing_pack_file() => continue,
+            Err(err) => return Err(err),
+        };
         found = PackedEntry::NotWhole;
-        let pack = read_pack_bytes_cached(&idx.pack_path)?;
         let Some(data_end) = pack.len().checked_sub(idx.hash_bytes()) else {
             continue;
         };
@@ -7080,7 +7101,11 @@ pub(crate) fn packed_full_object_range(
     oid: &ObjectId,
 ) -> Result<Option<(Arc<PackData>, usize, usize)>> {
     for (idx, entry_offset) in packs_holding(objects_dir, oid, PackPreference::Newest)? {
-        let pack_bytes = read_pack_bytes_cached(&idx.pack_path)?;
+        let pack_bytes = match read_pack_bytes_cached(&idx.pack_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.is_missing_pack_file() => continue,
+            Err(err) => return Err(err),
+        };
         let start = entry_offset as usize;
         let mut p = start;
         let Ok((packed_type, _size)) = parse_pack_object_header(&pack_bytes, &mut p) else {
@@ -9433,6 +9458,120 @@ mod tests {
         let (before, after) = (pack_names(before), pack_names(after));
         assert_ne!(before, after);
         assert!(after.iter().all(|p| p.is_file()), "{after:?}");
+    }
+
+    /// Long-lived [`Repository`] reads must survive `git repack -a -d` that replaces packs (#2608).
+    #[test]
+    fn long_lived_repository_survives_repack_all_delete() {
+        use crate::environment::RepositoryOptions;
+        use crate::repo::Repository;
+
+        let _guard = pack_cache_test_guard();
+        clear_pack_cache();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("r.git");
+        git(tmp.path(), &["init", "-q", "--bare", dir.to_str().unwrap()]);
+        let mut oids = Vec::new();
+        for name in ["a", "b"] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, name).expect("write fixture blob");
+            let oid_hex = {
+                let out = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&dir)
+                    .arg("hash-object")
+                    .arg("-w")
+                    .arg(&file)
+                    .output()
+                    .expect("hash-object");
+                assert!(out.status.success());
+                String::from_utf8(out.stdout)
+                    .expect("utf8")
+                    .trim()
+                    .to_owned()
+            };
+            git(
+                &dir,
+                &["update-ref", &format!("refs/tags/{name}"), oid_hex.as_str()],
+            );
+            git(&dir, &["repack", "-d", "-q"]);
+            oids.push(ObjectId::from_hex(&oid_hex).expect("oid"));
+        }
+
+        let repo =
+            Repository::open(&dir, &RepositoryOptions::empty()).expect("open bare repository");
+        repo.odb().read(&oids[0]).expect("prime pack listing");
+        git(&dir, &["repack", "-a", "-d", "-q"]);
+        repo.odb()
+            .read(&oids[1])
+            .expect("read object from replacement pack without invalidation");
+        assert!(repo.odb().contains(&oids[1]).expect("contains"));
+    }
+
+    #[test]
+    fn long_lived_repository_survives_git_gc_aggressive() {
+        use crate::environment::RepositoryOptions;
+        use crate::repo::Repository;
+
+        let _guard = pack_cache_test_guard();
+        clear_pack_cache();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("r.git");
+        git(tmp.path(), &["init", "-q", "--bare", dir.to_str().unwrap()]);
+        let mut oids = Vec::new();
+        for name in ["a", "b"] {
+            let file = tmp.path().join(name);
+            std::fs::write(&file, name).expect("write fixture blob");
+            let oid_hex = {
+                let out = Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&dir)
+                    .arg("hash-object")
+                    .arg("-w")
+                    .arg(&file)
+                    .output()
+                    .expect("hash-object");
+                assert!(out.status.success());
+                String::from_utf8(out.stdout)
+                    .expect("utf8")
+                    .trim()
+                    .to_owned()
+            };
+            git(
+                &dir,
+                &["update-ref", &format!("refs/tags/{name}"), oid_hex.as_str()],
+            );
+            git(&dir, &["repack", "-d", "-q"]);
+            oids.push(ObjectId::from_hex(&oid_hex).expect("oid"));
+        }
+
+        let repo =
+            Repository::open(&dir, &RepositoryOptions::empty()).expect("open bare repository");
+        repo.odb().read(&oids[0]).expect("prime pack listing");
+        git(&dir, &["gc", "--aggressive", "-q"]);
+        repo.odb().read(&oids[1]).expect("read after aggressive gc");
+    }
+
+    #[test]
+    fn vanished_pack_index_without_replacement_is_not_found_not_io() {
+        use crate::odb::Odb;
+
+        let _guard = pack_cache_test_guard();
+        clear_pack_cache();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let objects = tmp.path().join("objects");
+        let (pack, oid, off) = single_blob_pack(b"gone-only");
+        let idx = install_synthetic_pack(&objects, "gone", &pack, &[(oid, off)]);
+        read_object_from_packs(&objects, &oid).expect("warm cache");
+        std::fs::remove_file(&idx.pack_path).expect("remove pack");
+        let odb = Odb::new(&objects);
+        assert!(
+            matches!(
+                odb.read(&oid),
+                Err(Error::Object(ObjectError::NotFound { .. }))
+            ),
+            "vanished pack with no replacement must be NotFound"
+        );
     }
 
     /// A pack holding one commit entry whose zlib stream uses stored blocks, so it takes more
