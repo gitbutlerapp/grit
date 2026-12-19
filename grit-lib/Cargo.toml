@@ -452,6 +452,11 @@ path = "tests/remote_dispatch.rs"
 required-features = ["full-tests"]
 
 [[test]]
+name = "fetch_local_sha256_oid_refspec_2604"
+path = "tests/fetch_local_sha256_oid_refspec_2604.rs"
+required-features = ["full-tests"]
+
+[[test]]
 name = "remote_rename_git_compat"
 path = "tests/remote_rename_git_compat.rs"
 required-features = ["full-tests"]
