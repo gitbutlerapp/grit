@@ -353,6 +353,7 @@ fn snapshot_changes(
     let new_tree = odb.commit_tree(&current)?;
     let entries = diff_trees(odb, Some(&old_tree), Some(&new_tree), "")?;
     let config = repo.config().snapshot()?;
+    let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(repo)?;
     let files = build_file_diffs(
         odb,
         entries,
@@ -360,6 +361,7 @@ fn snapshot_changes(
         DiffOptions::default(),
         &config,
         &repo.thread_policy(),
+        Some(path_attrs),
     )?;
     Ok(Some(files.totals.unwrap_or_default()))
 }

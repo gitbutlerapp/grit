@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::diff::path_attrs::DiffPathAttrs;
 use crate::diff::structured::{structured_file_diff, SideBytes, StructuredFileDiff};
 use crate::diff::targets::{
     diff_index_to_tree_for_paths, limit_target_entries, stored_target_entries,
@@ -59,7 +60,8 @@ pub struct FileChange {
     pub old_bytes: SideBytes,
     /// New side contents, read from the working tree for working-tree changes.
     pub new_bytes: SideBytes,
-    /// Either side is treated as binary; a binary change may carry neither side's bytes.
+    /// Either side is treated as binary (NUL in the first 8 KiB, `core.bigFileThreshold`,
+    /// or the path's `diff` / `binary` gitattribute); a binary change may carry neither side's bytes.
     pub binary: bool,
     /// The object ids differ (false for a mode-only change).
     pub content_changed: bool,
@@ -167,8 +169,15 @@ pub(crate) fn load_object_changes(
         .resolve(ParallelOp::DiffContent, config.as_ref());
     let odb = repo.odb();
     let est_bytes = entries.len().saturating_mul(8192);
+    let path_attrs = DiffPathAttrs::load(repo)?;
     try_par_map(entries, par_opts, est_bytes, |entry| {
-        load_change(odb, entry.clone(), None)
+        load_change(
+            odb,
+            entry.clone(),
+            None,
+            Some(path_attrs.as_ref()),
+            Some(config.as_ref()),
+        )
     })
     .map_err(|ParallelHashError::Task(err)| err)
 }
@@ -188,15 +197,17 @@ pub(crate) fn load_change(
     odb: &Odb,
     entry: DiffEntry,
     worktree: Option<&WorktreeSide<'_>>,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&crate::config::ConfigSet>,
 ) -> Result<FileChange> {
     let (new_bytes, new_binary) = match worktree {
-        Some(side) => load_worktree_new_side(odb, &entry, side)?,
-        None => load_new_side(odb, &entry)?,
+        Some(side) => load_worktree_new_side(odb, &entry, side, path_attrs, classify_config)?,
+        None => load_new_side(odb, &entry, path_attrs, classify_config)?,
     };
     let (old_bytes, old_binary) = if new_binary {
         (old_side_without_payload(odb, &entry, worktree)?, false)
     } else {
-        load_old_side(odb, &entry)?
+        load_old_side(odb, &entry, path_attrs, classify_config)?
     };
     Ok(FileChange::from_entry(
         entry,
@@ -211,10 +222,12 @@ pub(crate) fn load_changes(
     odb: &Odb,
     entries: Vec<DiffEntry>,
     worktree: Option<&WorktreeSide<'_>>,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&crate::config::ConfigSet>,
 ) -> Result<Vec<FileChange>> {
     entries
         .into_iter()
-        .map(|entry| load_change(odb, entry, worktree))
+        .map(|entry| load_change(odb, entry, worktree, path_attrs, classify_config))
         .collect()
 }
 
@@ -251,6 +264,8 @@ fn load_worktree_new_side(
     odb: &Odb,
     entry: &DiffEntry,
     side: &WorktreeSide<'_>,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&crate::config::ConfigSet>,
 ) -> Result<(SideBytes, bool)> {
     if entry.new_mode == FileMode::GITLINK {
         let line = worktree_gitlink_line(entry, side.work_tree);
@@ -260,12 +275,16 @@ fn load_worktree_new_side(
         return Ok((SideBytes::from_bytes(Vec::new()), false));
     }
     let Some(path) = entry.new_path.as_deref().or(entry.old_path.as_deref()) else {
-        return load_new_side(odb, entry);
+        return load_new_side(odb, entry, path_attrs, classify_config);
     };
     // Working-tree entries often carry only a hash of the normalized file, and the blob is not
     // in the object database until it is staged, so always read the live file.
     let index_entry = side.index.get(&crate::repo_relpath::storage_bytes(path), 0);
     let rules = side.rules.lock().unwrap_or_else(|e| e.into_inner());
+    let dot_git = side.work_tree.join(".git");
+    let classify_git_dir = odb
+        .config_git_dir()
+        .or(dot_git.exists().then_some(dot_git.as_path()));
     load_worktree_side_for_diff(
         odb,
         side.work_tree,
@@ -275,6 +294,8 @@ fn load_worktree_new_side(
         index_entry,
         Some(&rules),
         false,
+        path_attrs,
+        classify_git_dir,
     )
 }
 
@@ -849,7 +870,15 @@ impl<'repo> UncommittedDiff<'repo> {
             index: &self.index,
             rules: &rules,
         };
-        load_changes(self.repo.odb(), entries, Some(&side))
+        let path_attrs = DiffPathAttrs::load(self.repo)?;
+        let config = self.repo.config().snapshot()?;
+        load_changes(
+            self.repo.odb(),
+            entries,
+            Some(&side),
+            Some(path_attrs.as_ref()),
+            Some(config.as_ref()),
+        )
     }
 
     fn work_tree(&self) -> Result<&'repo Path> {
@@ -875,6 +904,8 @@ impl<'repo> UncommittedDiff<'repo> {
 mod tests {
     use super::*;
     use crate::error::Error;
+    use crate::porcelain::add::stage_for_commit;
+    use crate::progress::{CancelToken, NullProgress};
     use crate::repo::{InitOptions, RepositoryError};
 
     fn entry(status: DiffStatus, old: Option<&str>, new: Option<&str>) -> DiffEntry {
@@ -1072,6 +1103,96 @@ mod tests {
         assert!(!text[0].binary);
         assert_eq!(text[0].old_bytes.text(), "a\n");
         assert_eq!(metrics.blob_content_reads(), 2);
+    }
+
+    fn commit_all(repo: &Repository, message: &str) {
+        use crate::ident::Signature;
+        use crate::porcelain::add::stage_for_commit;
+        use crate::porcelain::commit::{create_commit, CommitRequest};
+        stage_for_commit(repo, &mut NullProgress, &CancelToken::never())
+            .unwrap_or_else(|e| panic!("stage: {e}"));
+        let mut req = CommitRequest::new(message);
+        req.author =
+            Some(Signature::new("T", "t@example.com", repo.identity_now()).expect("author"));
+        req.committer =
+            Some(Signature::new("T", "t@example.com", repo.identity_now()).expect("committer"));
+        create_commit(repo, &req, &mut NullProgress, &CancelToken::never())
+            .unwrap_or_else(|e| panic!("commit: {e}"));
+    }
+
+    #[test]
+    fn binary_gitattribute_marks_nul_free_staged_blob_as_binary() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let (repo, _) = Repository::init(dir.path(), &InitOptions::default())
+            .unwrap_or_else(|e| panic!("init: {e}"));
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin binary\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        commit_all(&repo, "base");
+        std::fs::write(dir.path().join("x.bin"), b"text\n").unwrap_or_else(|e| panic!("{e}"));
+        stage_for_commit(&repo, &mut NullProgress, &CancelToken::never())
+            .unwrap_or_else(|e| panic!("stage: {e}"));
+        let index = repo.load_index().unwrap_or_else(|e| panic!("index: {e}"));
+        let entries = UncommittedDiff::new(&repo, index)
+            .staged_entries(RenameDetection::Off)
+            .unwrap_or_else(|e| panic!("staged: {e}"));
+        let changes = repo
+            .diff()
+            .object_changes(&entries)
+            .unwrap_or_else(|e| panic!("load: {e}"));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "x.bin");
+        assert!(changes[0].binary);
+        assert_eq!(changes[0].line_stat(&DiffOptions::default()), None);
+    }
+
+    #[test]
+    fn minus_diff_gitattribute_marks_nul_free_staged_blob_as_binary() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let (repo, _) = Repository::init(dir.path(), &InitOptions::default())
+            .unwrap_or_else(|e| panic!("init: {e}"));
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin -diff\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        commit_all(&repo, "base");
+        std::fs::write(dir.path().join("y.bin"), b"plain\n").unwrap_or_else(|e| panic!("{e}"));
+        stage_for_commit(&repo, &mut NullProgress, &CancelToken::never())
+            .unwrap_or_else(|e| panic!("stage: {e}"));
+        let index = repo.load_index().unwrap_or_else(|e| panic!("index: {e}"));
+        let entries = UncommittedDiff::new(&repo, index)
+            .staged_entries(RenameDetection::Off)
+            .unwrap_or_else(|e| panic!("staged: {e}"));
+        let changes = repo
+            .diff()
+            .object_changes(&entries)
+            .unwrap_or_else(|e| panic!("load: {e}"));
+        assert!(changes[0].binary);
+    }
+
+    #[test]
+    fn nested_binary_gitattribute_on_worktree_diff() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let (repo, _) = Repository::init(dir.path(), &InitOptions::default())
+            .unwrap_or_else(|e| panic!("init: {e}"));
+        std::fs::write(dir.path().join("README"), b"init\n").unwrap_or_else(|e| panic!("{e}"));
+        commit_all(&repo, "init");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.path().join("sub/.gitattributes"), "*.bin binary\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.path().join("sub/a.bin"), b"hello\n").unwrap_or_else(|e| panic!("{e}"));
+        stage_for_commit(&repo, &mut NullProgress, &CancelToken::never())
+            .unwrap_or_else(|e| panic!("stage: {e}"));
+        let index = repo.load_index().unwrap_or_else(|e| panic!("index: {e}"));
+        let entries = UncommittedDiff::new(&repo, index)
+            .staged_entries(RenameDetection::Off)
+            .unwrap_or_else(|e| panic!("staged: {e}"));
+        let changes = repo
+            .diff()
+            .object_changes(&entries)
+            .unwrap_or_else(|e| panic!("load: {e}"));
+        let sub = changes
+            .iter()
+            .find(|c| c.path == "sub/a.bin")
+            .expect("sub/a.bin change");
+        assert!(sub.binary);
     }
 
     #[test]

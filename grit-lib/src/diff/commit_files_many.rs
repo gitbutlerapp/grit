@@ -206,6 +206,7 @@ fn diff_one_commit(
         super::sort_entries_by_path(&mut entries);
     }
     entries = filter_entries(diff.repository(), entries, pathspecs)?;
+    let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(diff.repository())?;
     let mut output = build_file_diffs(
         odb,
         entries,
@@ -215,6 +216,7 @@ fn diff_one_commit(
             .with_renames(crate::diff::RenameDetection::Off),
         config,
         thread_policy,
+        Some(path_attrs),
     )?;
     if output.totals.is_none() {
         output.totals = totals_for_detail(&output.files, opts.detail);
@@ -520,6 +522,7 @@ mod tests {
             &config,
             &policy,
         )?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(&repo)?;
         let single = build_file_diffs(
             repo.odb(),
             entries,
@@ -529,6 +532,7 @@ mod tests {
                 .with_renames(crate::diff::RenameDetection::Off),
             &config,
             &policy,
+            Some(path_attrs),
         )?;
         assert_eq!(many[0].output.files, single.files);
 

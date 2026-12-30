@@ -636,8 +636,8 @@ pub(crate) fn file_diff_from_tree_structured(
     if !t.binary && !structured.hunks.is_empty() {
         if let Ok(Some(matcher)) = funcname_attrs.matcher_arc_for_path(repo, config, &path) {
             if let (Ok((old_bytes, _)), Ok((new_bytes, _))) = (
-                super::tree_content::load_old_side(repo.odb(), e),
-                super::tree_content::load_new_side(repo.odb(), e),
+                super::tree_content::load_old_side(repo.odb(), e, None, None),
+                super::tree_content::load_new_side(repo.odb(), e, None, None),
             ) {
                 let (old_text, _) =
                     crate::diff::structured::side_texts_for_diff(&old_bytes, &new_bytes);
@@ -703,12 +703,14 @@ pub(crate) fn file_diffs_from_entries(
     let config = repo.config().snapshot()?;
     let thread_policy = repo.thread_policy();
     let opts = opts.cap_word_level_inline_for_changed_files(entries.len());
+    let path_attrs = super::path_attrs::DiffPathAttrs::load(repo)?;
     let structured = tree_diff_structured_parallel(
         repo.odb(),
         entries,
         config.as_ref(),
         &thread_policy,
         opts.clone(),
+        Some(path_attrs),
     )?;
     let funcname_attrs = PatchFuncnameAttrs::load_for_diff(repo)?;
     Ok(structured
@@ -975,7 +977,15 @@ fn unstaged_changes_inner(
         index,
         rules: &rules,
     };
-    load_changes(repo.odb(), entries, Some(&side))
+    let path_attrs = super::path_attrs::DiffPathAttrs::load(repo)?;
+    let config = repo.config().snapshot()?;
+    load_changes(
+        repo.odb(),
+        entries,
+        Some(&side),
+        Some(path_attrs.as_ref()),
+        Some(config.as_ref()),
+    )
 }
 
 pub(super) fn diff_index_to_tree_for_paths(
@@ -1080,7 +1090,15 @@ fn worktree_changes(
         index: &index,
         rules: &rules,
     };
-    load_changes(repo.odb(), entries, Some(&side))
+    let path_attrs = super::path_attrs::DiffPathAttrs::load(repo)?;
+    let config = repo.config().snapshot()?;
+    load_changes(
+        repo.odb(),
+        entries,
+        Some(&side),
+        Some(path_attrs.as_ref()),
+        Some(config.as_ref()),
+    )
 }
 
 fn pathspec_matcher_for_stored_diff<'a>(
@@ -1142,12 +1160,14 @@ fn tree_commit_changes(
         thread_policy,
         rename_threshold,
     )?;
+    let path_attrs = super::path_attrs::DiffPathAttrs::load(repo)?;
     tree_diff_structured_parallel(
         repo.odb(),
         result.entries,
         config,
         thread_policy,
         diff_options,
+        Some(path_attrs),
     )
 }
 
@@ -1202,12 +1222,14 @@ fn commit_changes(
         thread_policy,
         rename_threshold,
     )?;
+    let path_attrs = super::path_attrs::DiffPathAttrs::load(repo)?;
     tree_diff_structured_parallel(
         repo.odb(),
         result.entries,
         config,
         thread_policy,
         diff_options,
+        Some(path_attrs),
     )
 }
 
@@ -1254,12 +1276,14 @@ fn empty_tree_to_side_changes(
         thread_policy,
         rename_threshold,
     )?;
+    let path_attrs = super::path_attrs::DiffPathAttrs::load(repo)?;
     tree_diff_structured_parallel(
         repo.odb(),
         result.entries,
         config,
         thread_policy,
         diff_options,
+        Some(path_attrs),
     )
 }
 

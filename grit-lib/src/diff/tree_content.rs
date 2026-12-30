@@ -1,5 +1,6 @@
 //! Parallel blob loads for tree-to-tree diffs (commit ranges, `grit diff A B`).
 
+use super::path_attrs::DiffPathAttrs;
 use crate::config::ConfigSet;
 #[cfg(test)]
 use crate::diff_rename_parallel::parallel_map_indices;
@@ -99,7 +100,7 @@ pub struct TreeDiffStructured {
     pub entry: DiffEntry,
     /// Structured hunks and mode metadata.
     pub structured: StructuredFileDiff,
-    /// `true` when either side looks like a binary blob (NUL in the first 8 KiB).
+    /// `true` when either side is binary (content, size threshold, or `diff` / `binary` attribute).
     pub binary: bool,
     /// Old-side byte length (for binary `--stat` rows).
     pub old_size: u64,
@@ -119,7 +120,7 @@ pub(crate) struct TreeDiffContent {
     pub old_bytes: SideBytes,
     /// New-side bytes prepared for structured diffing.
     pub new_bytes: SideBytes,
-    /// `true` when either side looks like a binary blob (NUL in the first 8 KiB).
+    /// `true` when either side is binary (content, size threshold, or `diff` / `binary` attribute).
     pub binary: bool,
 }
 
@@ -147,8 +148,8 @@ pub(crate) fn tree_diff_contents_parallel(
     let est_bytes = entries.len().saturating_mul(8192);
     let rows = parallel_map_indices(odb, entries.len(), par_opts, est_bytes, |i| {
         let entry = &entries[i];
-        let (old_bytes, old_bin) = load_old_side(odb, entry)?;
-        let (new_bytes, new_bin) = load_new_side(odb, entry)?;
+        let (old_bytes, old_bin) = load_old_side(odb, entry, None, None)?;
+        let (new_bytes, new_bin) = load_new_side(odb, entry, None, None)?;
         Ok::<TreeDiffContent, Error>(TreeDiffContent {
             entry: entry.clone(),
             old_bytes,
@@ -176,6 +177,7 @@ pub(crate) fn tree_diff_stat_parallel(
     config: &ConfigSet,
     thread_policy: &ThreadPolicy,
     diff_options: DiffOptions,
+    path_attrs: Option<Arc<DiffPathAttrs>>,
 ) -> Result<Vec<TreeDiffStatRow>> {
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -184,6 +186,7 @@ pub(crate) fn tree_diff_stat_parallel(
     let par_opts = per_entry_parallel_options(thread_policy, config, entries.len());
     let line_diff_opts = diff_options;
     let store = odb.pack_store_for(odb.objects_dir());
+    let attrs = path_attrs;
     let rows = try_par_map_with_local(
         &entries,
         par_opts,
@@ -194,7 +197,8 @@ pub(crate) fn tree_diff_stat_parallel(
                 && entry.old_oid == entry.new_oid
                 && entry.old_mode == entry.new_mode
             {
-                let (old_bytes, old_bin) = load_old_side(odb, entry)?;
+                let (old_bytes, old_bin) =
+                    load_old_side(odb, entry, attrs.as_deref(), Some(config))?;
                 let binary = old_bin;
                 let size = old_bytes.byte_len();
                 return Ok((
@@ -209,8 +213,8 @@ pub(crate) fn tree_diff_stat_parallel(
                     size,
                 ));
             }
-            let (old_bytes, old_bin) = load_old_side(odb, entry)?;
-            let (new_bytes, new_bin) = load_new_side(odb, entry)?;
+            let (old_bytes, old_bin) = load_old_side(odb, entry, attrs.as_deref(), Some(config))?;
+            let (new_bytes, new_bin) = load_new_side(odb, entry, attrs.as_deref(), Some(config))?;
             let binary = old_bin || new_bin;
             let old_size = old_bytes.byte_len();
             let new_size = new_bytes.byte_len();
@@ -241,12 +245,14 @@ pub(crate) fn tree_diff_structured_entry(
     odb: &Odb,
     entry: &DiffEntry,
     diff_options: &DiffOptions,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
 ) -> Result<TreeDiffStructured> {
     if !entry.old_oid.is_zero()
         && entry.old_oid == entry.new_oid
         && entry.old_mode == entry.new_mode
     {
-        let (old_bytes, old_bin) = load_old_side(odb, entry)?;
+        let (old_bytes, old_bin) = load_old_side(odb, entry, path_attrs, classify_config)?;
         let size = old_bytes.byte_len();
         return Ok(TreeDiffStructured {
             entry: entry.clone(),
@@ -263,8 +269,8 @@ pub(crate) fn tree_diff_structured_entry(
             patch_bytes: None,
         });
     }
-    let (old_bytes, old_bin) = load_old_side(odb, entry)?;
-    let (new_bytes, new_bin) = load_new_side(odb, entry)?;
+    let (old_bytes, old_bin) = load_old_side(odb, entry, path_attrs, classify_config)?;
+    let (new_bytes, new_bin) = load_new_side(odb, entry, path_attrs, classify_config)?;
     let binary = old_bin || new_bin;
     let old_size = old_bytes.byte_len();
     let new_size = new_bytes.byte_len();
@@ -312,6 +318,7 @@ pub(crate) fn for_each_tree_diff_structured(
     diff_options: DiffOptions,
     config: &ConfigSet,
     thread_policy: &ThreadPolicy,
+    path_attrs: Option<Arc<DiffPathAttrs>>,
     mut visit: impl FnMut(TreeDiffStructured) -> Result<()>,
 ) -> Result<()> {
     if entries.is_empty() {
@@ -321,9 +328,16 @@ pub(crate) fn for_each_tree_diff_structured(
     let diff_options = diff_options.cap_word_level_inline_for_changed_files(entries.len());
     let par_opts = per_entry_parallel_options(thread_policy, config, entries.len());
     let n_workers = par_opts.threads.get();
+    let attrs = path_attrs;
     if n_workers <= 1 || entries.len() < 2 {
         for entry in entries {
-            visit(tree_diff_structured_entry(odb, entry, &diff_options)?)?;
+            visit(tree_diff_structured_entry(
+                odb,
+                entry,
+                &diff_options,
+                attrs.as_deref(),
+                Some(config),
+            )?)?;
         }
         return Ok(());
     }
@@ -334,7 +348,9 @@ pub(crate) fn for_each_tree_diff_structured(
         1,
         n_workers,
         || PackReadContextGuard::install(Arc::clone(&store)),
-        move |_ctx, entry| tree_diff_structured_entry(odb, entry, &line_diff_opts),
+        move |_ctx, entry| {
+            tree_diff_structured_entry(odb, entry, &line_diff_opts, attrs.as_deref(), Some(config))
+        },
         move |_batch, rows| {
             for row in rows {
                 visit(row)?;
@@ -358,6 +374,7 @@ pub(crate) fn tree_diff_structured_parallel(
     config: &ConfigSet,
     thread_policy: &ThreadPolicy,
     diff_options: DiffOptions,
+    path_attrs: Option<Arc<DiffPathAttrs>>,
 ) -> Result<Vec<TreeDiffStructured>> {
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -366,13 +383,16 @@ pub(crate) fn tree_diff_structured_parallel(
     let diff_options = diff_options.cap_word_level_inline_for_changed_files(entries.len());
     let par_opts = per_entry_parallel_options(thread_policy, config, entries.len());
     let line_diff_opts = diff_options;
+    let attrs = path_attrs;
     let store = odb.pack_store_for(odb.objects_dir());
     let rows = try_par_map_with_local(
         &entries,
         par_opts,
         0,
         || PackReadContextGuard::install(Arc::clone(&store)),
-        move |_ctx, entry| tree_diff_structured_entry(odb, entry, &line_diff_opts),
+        move |_ctx, entry| {
+            tree_diff_structured_entry(odb, entry, &line_diff_opts, attrs.as_deref(), Some(config))
+        },
     );
     match rows {
         Ok(rows) => Ok(rows),
@@ -380,7 +400,12 @@ pub(crate) fn tree_diff_structured_parallel(
     }
 }
 
-pub(crate) fn load_old_side(odb: &Odb, e: &DiffEntry) -> Result<(SideBytes, bool)> {
+pub(crate) fn load_old_side(
+    odb: &Odb,
+    e: &DiffEntry,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
+) -> Result<(SideBytes, bool)> {
     if e.old_mode == FileMode::GITLINK {
         return Ok((
             SideBytes::from_bytes(gitlink_line(&e.old_oid).into_bytes()),
@@ -391,10 +416,23 @@ pub(crate) fn load_old_side(odb: &Odb, e: &DiffEntry) -> Result<(SideBytes, bool
         return Ok((SideBytes::from_bytes(Vec::new()), false));
     }
     let path = e.old_path.as_deref().or(e.new_path.as_deref());
-    load_odb_blob_side_for_diff(odb, &e.old_oid, path, false)
+    load_odb_blob_side_for_diff(
+        odb,
+        &e.old_oid,
+        path,
+        e.old_mode,
+        false,
+        path_attrs,
+        classify_config,
+    )
 }
 
-pub(crate) fn load_new_side(odb: &Odb, e: &DiffEntry) -> Result<(SideBytes, bool)> {
+pub(crate) fn load_new_side(
+    odb: &Odb,
+    e: &DiffEntry,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
+) -> Result<(SideBytes, bool)> {
     if e.new_mode == FileMode::GITLINK {
         return Ok((
             SideBytes::from_bytes(gitlink_line(&e.new_oid).into_bytes()),
@@ -405,7 +443,15 @@ pub(crate) fn load_new_side(odb: &Odb, e: &DiffEntry) -> Result<(SideBytes, bool
         return Ok((SideBytes::from_bytes(Vec::new()), false));
     }
     let path = e.new_path.as_deref().or(e.old_path.as_deref());
-    load_odb_blob_side_for_diff(odb, &e.new_oid, path, false)
+    load_odb_blob_side_for_diff(
+        odb,
+        &e.new_oid,
+        path,
+        e.new_mode,
+        false,
+        path_attrs,
+        classify_config,
+    )
 }
 
 /// Text a gitlink side contributes to a patch: `Subproject commit <hex>\n`,
@@ -423,25 +469,47 @@ fn git_dir_for_diff(odb: &Odb) -> Option<&Path> {
 
 /// True when a path's attributes or textconv require reading a blob above
 /// [`Odb::big_file_threshold`](crate::objects::odb::Odb::big_file_threshold).
-fn diff_side_must_read_large_blob(odb: &Odb, path: &str) -> Result<bool> {
+fn diff_side_must_read_large_blob(
+    odb: &Odb,
+    path: &str,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
+) -> Result<bool> {
     let Some(git_dir) = git_dir_for_diff(odb) else {
         return Ok(false);
     };
+    let config = if let Some(config) = classify_config {
+        config
+    } else {
+        let loaded = crate::config::ConfigSet::load(
+            &crate::environment::Environment::empty(),
+            Some(git_dir),
+            &crate::config::LoadConfigOptions::standard(
+                &crate::environment::Environment::empty(),
+                Some(git_dir),
+            ),
+        )?;
+        return diff_side_must_read_large_blob_with_config(git_dir, path, path_attrs, &loaded);
+    };
+    diff_side_must_read_large_blob_with_config(git_dir, path, path_attrs, config)
+}
+
+fn diff_side_must_read_large_blob_with_config(
+    git_dir: &Path,
+    path: &str,
+    path_attrs: Option<&DiffPathAttrs>,
+    config: &ConfigSet,
+) -> Result<bool> {
+    if let Some(attrs) = path_attrs {
+        return attrs.diff_side_must_read_large_blob(git_dir, config, path);
+    }
     if diff_attr_forces_text(git_dir, path) {
         return Ok(true);
     }
-    let config = crate::config::ConfigSet::load(
-        &crate::environment::Environment::empty(),
-        Some(git_dir),
-        &crate::config::LoadConfigOptions::standard(
-            &crate::environment::Environment::empty(),
-            Some(git_dir),
-        ),
-    )?;
-    if diff_textconv_active(git_dir, &config, path) {
+    if diff_textconv_active(git_dir, config, path) {
         return Ok(true);
     }
-    Ok(diff_driver_forces_text(git_dir, &config, path))
+    Ok(diff_driver_forces_text(git_dir, config, path))
 }
 
 /// Whether a blob/worktree side at `size` bytes should be treated as binary without reading
@@ -451,7 +519,14 @@ pub(crate) fn treat_side_as_binary_without_reading(
     size: u64,
     path: Option<&str>,
     force_read_content: bool,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
 ) -> Result<bool> {
+    if let (Some(path), Some(attrs)) = (path, path_attrs) {
+        if attrs.diff_attr_forces_binary(path) {
+            return Ok(!force_read_content);
+        }
+    }
     if force_read_content || size == 0 {
         return Ok(false);
     }
@@ -460,7 +535,7 @@ pub(crate) fn treat_side_as_binary_without_reading(
         return Ok(false);
     }
     if let Some(path) = path {
-        if diff_side_must_read_large_blob(odb, path)? {
+        if diff_side_must_read_large_blob(odb, path, path_attrs, classify_config)? {
             return Ok(false);
         }
     }
@@ -474,8 +549,18 @@ pub(crate) fn treat_side_as_binary_without_reading(
 pub(crate) fn side_bytes_after_blob_read(
     data: Vec<u8>,
     retain_binary_payload: bool,
+    path: Option<&str>,
+    mode: FileMode,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
+    git_dir: Option<&Path>,
 ) -> (SideBytes, bool) {
-    let binary = crate::crlf::is_binary(&data);
+    let binary = match (path, path_attrs, classify_config, git_dir) {
+        (Some(path), Some(attrs), Some(config), Some(git_dir)) => {
+            attrs.side_content_is_binary(git_dir, config, path, &data, mode)
+        }
+        _ => crate::crlf::is_binary(&data),
+    };
     let size = data.len() as u64;
     if binary && !retain_binary_payload {
         (SideBytes::unread(size), true)
@@ -497,15 +582,31 @@ pub(crate) fn load_odb_blob_side_for_diff(
     odb: &Odb,
     oid: &ObjectId,
     path: Option<&str>,
+    mode: FileMode,
     force_read_content: bool,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
 ) -> Result<(SideBytes, bool)> {
     if *oid == ObjectId::zero() {
         return Ok((SideBytes::unread(0), false));
     }
+    if let (Some(path), Some(attrs)) = (path, path_attrs) {
+        if !force_read_content && attrs.diff_attr_forces_binary(path) {
+            let info = odb.read_info(oid)?;
+            return Ok((SideBytes::unread(info.size), true));
+        }
+    }
     if !force_read_content {
         let info = odb.read_info(oid)?;
         if info.kind == ObjectKind::Blob
-            && treat_side_as_binary_without_reading(odb, info.size, path, false)?
+            && treat_side_as_binary_without_reading(
+                odb,
+                info.size,
+                path,
+                false,
+                path_attrs,
+                classify_config,
+            )?
         {
             return Ok((SideBytes::unread(info.size), true));
         }
@@ -514,7 +615,15 @@ pub(crate) fn load_odb_blob_side_for_diff(
     #[cfg(test)]
     odb.hot_path_metrics().record_blob_content_read();
     let data = odb.read(oid)?.data;
-    Ok(side_bytes_after_blob_read(data, force_read_content))
+    Ok(side_bytes_after_blob_read(
+        data,
+        force_read_content,
+        path,
+        mode,
+        path_attrs,
+        classify_config,
+        git_dir_for_diff(odb),
+    ))
 }
 
 #[cfg(test)]
@@ -629,6 +738,7 @@ mod tests {
             DiffOptions::default(),
             &config,
             &ThreadPolicy::default(),
+            None,
         )
         .expect("name-only");
         metrics.set_blob_counting(false);
@@ -717,6 +827,7 @@ mod tests {
                     &config,
                     &ThreadPolicy::default().with_threads_override(Some(threads)),
                     DiffOptions::default(),
+                    None,
                 )
                 .expect("structured diff")
             };
@@ -761,7 +872,15 @@ mod tests {
         let metrics = odb.hot_path_metrics();
         metrics.set_blob_counting(true);
         metrics.reset_blob_content_reads();
-        let structured = tree_diff_structured_entry(odb, &entries[0], &DiffOptions::default())?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(&repo)?;
+        let config = repo.config().snapshot()?;
+        let structured = tree_diff_structured_entry(
+            odb,
+            &entries[0],
+            &DiffOptions::default(),
+            Some(path_attrs.as_ref()),
+            Some(config.as_ref()),
+        )?;
         metrics.set_blob_counting(false);
         assert!(
             !structured.binary,
@@ -820,6 +939,7 @@ mod tests {
             &config,
             &ThreadPolicy::default(),
             DiffOptions::default(),
+            None,
         )
         .expect("stat");
         metrics.set_blob_counting(false);
@@ -866,6 +986,7 @@ mod tests {
             &config,
             &ThreadPolicy::default(),
             DiffOptions::default(),
+            None,
         )
         .expect("stat");
         metrics.set_blob_counting(false);
@@ -912,6 +1033,7 @@ mod tests {
             &config,
             &ThreadPolicy::default(),
             DiffOptions::default(),
+            None,
         )
         .expect("stat");
         metrics.set_blob_counting(false);
@@ -948,6 +1070,7 @@ mod tests {
                 &config,
                 &ThreadPolicy::default().with_threads_override(Some(threads)),
                 DiffOptions::default(),
+                None,
             )
             .expect("structured diff")
         };

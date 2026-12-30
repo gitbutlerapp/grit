@@ -103,3 +103,42 @@ fn combined_merge_binary_addition_is_binary_not_text() {
         "must not build structured text hunks"
     );
 }
+
+#[test]
+fn combined_merge_nested_gitattributes_binary_without_nul() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init"]);
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/.gitattributes"), "*.bin binary\n").unwrap();
+    git(dir.path(), &["add", "sub/.gitattributes"]);
+    git(dir.path(), &["commit", "-m", "attrs"]);
+    let merge = empty_parent_merge_with_blob(dir.path(), b"plain text\n", "sub/a.bin");
+    let repo = Repository::open(
+        &dir.path().join(".git"),
+        &RepositoryOptions::empty().with_work_tree(dir.path()),
+    )
+    .unwrap();
+    let out = repo
+        .diff()
+        .commit_files(
+            &merge,
+            DiffMerges::Combined,
+            DiffDetail::Patch,
+            &DiffOptions::default(),
+            &Pathspec::entire_tree(PathspecGlobalFlags::default()),
+        )
+        .unwrap();
+    let file = out
+        .files
+        .iter()
+        .find(|f| f.path == "sub/a.bin")
+        .expect("sub/a.bin in combined diff");
+    assert!(
+        file.binary,
+        "nested `binary` attribute must classify NUL-free content as binary"
+    );
+    assert!(
+        file.combined.is_none(),
+        "must not build combined text hunks for binary path"
+    );
+}

@@ -7,6 +7,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use super::funcname_attrs::PatchFuncnameAttrs;
+use super::path_attrs::DiffPathAttrs;
 use super::structured::{StructuredFileDiff, StructuredLine, StructuredLineKind};
 use crate::commit_pretty::{abbrev_hex, resolve_core_abbrev_len};
 use crate::config::ConfigSet;
@@ -445,6 +446,8 @@ fn write_diff_entry_patch_from_structured<W: Write>(
         return Ok(());
     }
     let path = entry.new_path.as_deref().or(entry.old_path.as_deref());
+    let path_attrs = DiffPathAttrs::load(repo)?;
+    let attrs_ref = Some(path_attrs.as_ref());
     let force_read = is_binary;
     let use_structured = !is_binary
         && !structured.hunks.is_empty()
@@ -456,7 +459,10 @@ fn write_diff_entry_patch_from_structured<W: Write>(
             entry.old_oid,
             old_mode == FileMode::ABSENT,
             path,
+            old_mode,
             force_read,
+            attrs_ref,
+            Some(config),
         )?;
         let old_text = std::str::from_utf8(&old_bytes).map_err(|_| {
             crate::error::Error::Object(ObjectError::Corrupt {
@@ -481,14 +487,20 @@ fn write_diff_entry_patch_from_structured<W: Write>(
         entry.old_oid,
         old_mode == FileMode::ABSENT,
         path,
+        old_mode,
         force_read,
+        attrs_ref,
+        Some(config),
     )?;
     let new_bytes = read_blob_side(
         odb,
         entry.new_oid,
         new_mode == FileMode::ABSENT,
         path,
+        new_mode,
         force_read,
+        attrs_ref,
+        Some(config),
     )?;
     if old_bytes == new_bytes {
         return Ok(());
@@ -1038,19 +1050,26 @@ fn write_diff_entry_patch<W: Write>(
     let new_mode = entry.new_mode;
     let path = entry.new_path.as_deref().or(entry.old_path.as_deref());
     let force_read = binary_format == LogPatchBinaryFormat::GitApplyBinaryPatch;
+    let path_attrs = DiffPathAttrs::load(repo)?;
     let (old_bytes, old_bin) = load_patch_blob_side(
         odb,
         entry.old_oid,
         old_mode == FileMode::ABSENT,
         path,
+        old_mode,
         force_read,
+        Some(path_attrs.as_ref()),
+        Some(config),
     )?;
     let (new_bytes, new_bin) = load_patch_blob_side(
         odb,
         entry.new_oid,
         new_mode == FileMode::ABSENT,
         path,
+        new_mode,
         force_read,
+        Some(path_attrs.as_ref()),
+        Some(config),
     )?;
     write_diff_entry_patch_with_resolved_bytes(
         out,
@@ -1094,8 +1113,15 @@ fn write_diff_entry_patch_with_resolved_bytes<W: Write>(
         .unwrap_or("dev/null");
     let old_mode = entry.old_mode;
     let new_mode = entry.new_mode;
-    let is_binary =
-        side_known_binary || merge_file::is_binary(old_bytes) || merge_file::is_binary(new_bytes);
+    let git_path = entry
+        .new_path
+        .as_deref()
+        .or(entry.old_path.as_deref())
+        .unwrap_or("");
+    let content_binary = merge_file::is_binary(old_bytes) || merge_file::is_binary(new_bytes);
+    let is_binary = side_known_binary
+        || funcname_attrs.path_diff_forces_binary(git_path)
+        || (content_binary && !funcname_attrs.path_diff_forces_text(git_path));
     let index_full_oid = is_binary && binary_format == LogPatchBinaryFormat::GitApplyBinaryPatch;
     write_diff_entry_patch_headers(out, repo, entry, opts, abbrev_cache, index_full_oid)?;
 
@@ -1374,6 +1400,7 @@ impl EntrySide {
 /// Index and attribute rules for reading [`PatchSide::Worktree`] sides, loaded on first use.
 struct WorktreeSideReader<'r> {
     work_tree: &'r std::path::Path,
+    git_dir: &'r std::path::Path,
     index: Index,
     rules: WorktreeRules,
 }
@@ -1385,6 +1412,7 @@ impl<'r> WorktreeSideReader<'r> {
         let rules = WorktreeRules::from_repository(repo, &index)?;
         Ok(Self {
             work_tree,
+            git_dir: repo.git_dir(),
             index,
             rules,
         })
@@ -1401,6 +1429,8 @@ impl<'r> WorktreeSideReader<'r> {
             index_entry,
             Some(&self.rules),
             true,
+            None,
+            Some(self.git_dir),
         )?
         .0
         .data)
@@ -1419,13 +1449,20 @@ fn resolve_patch_side<'f, 'r>(
     }
     match source {
         PatchSide::Bytes(bytes) => Ok(Cow::Borrowed(bytes)),
-        PatchSide::Blob => Ok(Cow::Owned(read_blob_side(
-            repo.odb(),
-            oid,
-            false,
-            Some(side.path(&file.entry)),
-            true,
-        )?)),
+        PatchSide::Blob => {
+            let path_attrs = DiffPathAttrs::load(repo)?;
+            let config = repo.config().snapshot()?;
+            Ok(Cow::Owned(read_blob_side(
+                repo.odb(),
+                oid,
+                false,
+                Some(side.path(&file.entry)),
+                mode,
+                true,
+                Some(path_attrs.as_ref()),
+                Some(config.as_ref()),
+            )?))
+        }
         PatchSide::Worktree => {
             let reader = match worktree {
                 Some(reader) => reader,
@@ -1468,28 +1505,54 @@ fn entry_with_content_ids(
     Ok(entry)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_patch_blob_side(
     odb: &Odb,
     oid: ObjectId,
     is_missing: bool,
     path: Option<&str>,
+    mode: FileMode,
     force_read_content: bool,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
 ) -> Result<(Vec<u8>, bool)> {
     if is_missing || oid == zero_oid() || oid == empty_blob_oid() {
         return Ok((Vec::new(), false));
     }
-    let (side, binary) = load_odb_blob_side_for_diff(odb, &oid, path, force_read_content)?;
+    let (side, binary) = load_odb_blob_side_for_diff(
+        odb,
+        &oid,
+        path,
+        mode,
+        force_read_content,
+        path_attrs,
+        classify_config,
+    )?;
     Ok((side.data, binary))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_blob_side(
     odb: &Odb,
     oid: ObjectId,
     is_missing: bool,
     path: Option<&str>,
+    mode: FileMode,
     force_read_content: bool,
+    path_attrs: Option<&DiffPathAttrs>,
+    classify_config: Option<&ConfigSet>,
 ) -> Result<Vec<u8>> {
-    Ok(load_patch_blob_side(odb, oid, is_missing, path, force_read_content)?.0)
+    Ok(load_patch_blob_side(
+        odb,
+        oid,
+        is_missing,
+        path,
+        mode,
+        force_read_content,
+        path_attrs,
+        classify_config,
+    )?
+    .0)
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 use grit_lib::config::environment::RepositoryOptions;
 use grit_lib::diff::{
     DiffDetail, DiffOptions, DiffStat, DiffStatus, DiffTarget, RenameDetection, TreeDiffOptions,
+    UncommittedDiff,
 };
 use grit_lib::parallel::ThreadPolicy;
 use grit_lib::repo::Repository;
@@ -289,4 +290,48 @@ fn diffstat_honors_rename_detection_like_git() {
     let _ = blob;
     let _ = tip;
     let _ = base;
+}
+
+#[test]
+fn staged_binary_gitattribute_stat_matches_git_shortstat() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    write_file(root, ".gitattributes", "*.bin binary\n");
+    git(root, &["add", "."]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    write_file(root, "x.bin", "text\n");
+    git(root, &["add", "x.bin"]);
+    let git_short = git(root, &["diff", "--cached", "--shortstat"]);
+    assert!(
+        git_short.contains("0 insertions"),
+        "git should treat attr-binary file as binary: {git_short}"
+    );
+
+    let repo = Repository::discover(Some(root), &RepositoryOptions::empty()).expect("open");
+    let index = repo.load_index().expect("index");
+    let entries = UncommittedDiff::new(&repo, index)
+        .staged_entries(RenameDetection::Off)
+        .expect("staged");
+    let out = repo
+        .diff()
+        .files_for_entries(entries, DiffDetail::Stat, &DiffOptions::default())
+        .expect("stat");
+    assert_eq!(out.files.len(), 1);
+    assert!(out.files[0].binary);
+    let totals = out.totals.expect("totals");
+    assert_eq!(totals.insertions, 0);
+    assert_eq!(totals.deletions, 0);
 }

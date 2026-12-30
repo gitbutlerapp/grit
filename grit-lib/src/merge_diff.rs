@@ -740,7 +740,7 @@ pub enum CombinedPathLabels {
 
 /// How [`format_combined_textconv_patch`] renders one merge path.
 #[non_exhaustive]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CombinedPatchOptions<'a> {
     /// `diff --combined` or `diff --cc` header.
     pub format: CombinedDiffFormat,
@@ -763,6 +763,25 @@ pub struct CombinedPatchOptions<'a> {
     pub parent_sides: &'a [CombinedParentSide],
     /// Quoting for the `---` / `+++` path labels.
     pub path_quoting: PathQuoting,
+    /// Full work-tree attribute stack for binary classification (`None` uses root `.gitattributes` only).
+    #[doc(hidden)]
+    pub(crate) path_attrs: Option<&'a crate::diff::path_attrs::DiffPathAttrs>,
+}
+
+impl std::fmt::Debug for CombinedPatchOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CombinedPatchOptions")
+            .field("format", &self.format)
+            .field("abbrev", &self.abbrev)
+            .field("context_lines", &self.context_lines)
+            .field("textconv", &self.textconv)
+            .field("whitespace", &self.whitespace)
+            .field("path_labels", &self.path_labels)
+            .field("parent_blob_paths", &self.parent_blob_paths)
+            .field("parent_sides", &self.parent_sides)
+            .field("path_quoting", &self.path_quoting)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for CombinedPatchOptions<'_> {
@@ -777,6 +796,7 @@ impl Default for CombinedPatchOptions<'_> {
             parent_blob_paths: None,
             parent_sides: &[],
             path_quoting: PathQuoting::default(),
+            path_attrs: None,
         }
     }
 }
@@ -901,12 +921,20 @@ pub fn format_combined_textconv_patch(
     let roid = blob_oid_at_path(odb, result_tree, path)?;
 
     let textconv_for_patch = use_textconv && diff_textconv_active(git_dir, config, path);
-    if !textconv_for_patch
-        && (parent_blobs
+    let combined_binary = if let Some(attrs) = options.path_attrs {
+        let blob_refs: Vec<&[u8]> = parent_blobs
+            .iter()
+            .map(|b| b.as_slice())
+            .chain(std::iter::once(result_blob.as_slice()))
+            .collect();
+        attrs.combined_path_is_binary(git_dir, config, path, &blob_refs)
+    } else {
+        parent_blobs
             .iter()
             .any(|b| is_binary_for_diff(git_dir, path, b))
-            || is_binary_for_diff(git_dir, path, &result_blob))
-    {
+            || is_binary_for_diff(git_dir, path, &result_blob)
+    };
+    if !textconv_for_patch && combined_binary {
         return Some(format_combined_binary(
             path,
             &parent_oids,

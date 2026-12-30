@@ -6,6 +6,7 @@ use crate::odb::Odb;
 use crate::parallel::ThreadPolicy;
 
 use super::detail::{DiffDetail, DiffTotals, FileDiff, LineStat};
+use super::path_attrs::DiffPathAttrs;
 use super::tree_content::{
     tree_diff_stat_parallel, tree_diff_structured_parallel, TreeDiffStructured,
 };
@@ -179,6 +180,7 @@ pub(crate) fn build_file_diffs(
     diff_options: DiffOptions,
     config: &ConfigSet,
     thread_policy: &ThreadPolicy,
+    path_attrs: Option<std::sync::Arc<DiffPathAttrs>>,
 ) -> Result<DiffFilesOutput> {
     let mut inexact_rename_skipped = None;
     let entries = entries_with_options_renames(
@@ -199,7 +201,14 @@ pub(crate) fn build_file_diffs(
             })
         }
         DiffDetail::Stat => {
-            let rows = tree_diff_stat_parallel(odb, entries, config, thread_policy, diff_options)?;
+            let rows = tree_diff_stat_parallel(
+                odb,
+                entries,
+                config,
+                thread_policy,
+                diff_options,
+                path_attrs,
+            )?;
             let files: Vec<FileDiff> = rows
                 .into_iter()
                 .map(|(entry, binary, stat, old_size, new_size)| {
@@ -214,8 +223,14 @@ pub(crate) fn build_file_diffs(
             })
         }
         DiffDetail::Patch => {
-            let structured =
-                tree_diff_structured_parallel(odb, entries, config, thread_policy, diff_options)?;
+            let structured = tree_diff_structured_parallel(
+                odb,
+                entries,
+                config,
+                thread_policy,
+                diff_options,
+                path_attrs,
+            )?;
             let files: Vec<FileDiff> = structured
                 .into_iter()
                 .map(file_diff_from_structured)
@@ -243,6 +258,7 @@ pub(crate) fn build_file_diffs_streaming(
     diff_options: DiffOptions,
     config: &ConfigSet,
     thread_policy: &ThreadPolicy,
+    path_attrs: Option<std::sync::Arc<DiffPathAttrs>>,
     mut emit: impl FnMut(FileDiff) -> Result<()>,
 ) -> Result<()> {
     use super::tree_content::for_each_tree_diff_structured;
@@ -254,6 +270,7 @@ pub(crate) fn build_file_diffs_streaming(
         diff_options,
         config,
         thread_policy,
+        path_attrs,
         |structured| emit(file_diff_from_structured(structured)),
     )
 }
@@ -415,6 +432,7 @@ mod tests {
             DiffOptions::default(),
             &config,
             &ThreadPolicy::default(),
+            None,
         )
         .expect("stat");
         assert_eq!(with_renames.files.len(), 1);
@@ -426,6 +444,7 @@ mod tests {
             DiffOptions::default().with_renames(crate::diff::RenameDetection::Off),
             &config,
             &ThreadPolicy::default(),
+            None,
         )
         .expect("stat");
         assert_eq!(without.files.len(), 2);

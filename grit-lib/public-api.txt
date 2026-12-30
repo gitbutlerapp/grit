@@ -3511,10 +3511,10 @@ pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::with_textconv(self,
 pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::with_whitespace(self, grit_lib::diff::combined_diff_patch::CombinedDiffWsOptions) -> Self
 impl core::default::Default for grit_lib::diff::merge_diff::CombinedPatchOptions<'_>
 pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'_>::default() -> Self
+impl core::fmt::Debug for grit_lib::diff::merge_diff::CombinedPatchOptions<'_>
+pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'a> core::clone::Clone for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
 pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::clone(&self) -> Self
-impl<'a> core::fmt::Debug for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
-pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'a> core::marker::Freeze for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
 impl<'a> core::marker::Send for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
 impl<'a> core::marker::Sync for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
@@ -10021,10 +10021,10 @@ pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::with_textconv(self,
 pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::with_whitespace(self, grit_lib::diff::combined_diff_patch::CombinedDiffWsOptions) -> Self
 impl core::default::Default for grit_lib::diff::merge_diff::CombinedPatchOptions<'_>
 pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'_>::default() -> Self
+impl core::fmt::Debug for grit_lib::diff::merge_diff::CombinedPatchOptions<'_>
+pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'a> core::clone::Clone for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
 pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::clone(&self) -> Self
-impl<'a> core::fmt::Debug for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
-pub fn grit_lib::diff::merge_diff::CombinedPatchOptions<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'a> core::marker::Freeze for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
 impl<'a> core::marker::Send for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>
 impl<'a> core::marker::Sync for grit_lib::diff::merge_diff::CombinedPatchOptions<'a>

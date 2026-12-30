@@ -33,6 +33,7 @@ mod merge_commit;
 mod no_index;
 mod options;
 mod patch_log;
+pub(crate) mod path_attrs;
 pub(crate) mod pickaxe;
 mod posix_ere;
 mod presentation;

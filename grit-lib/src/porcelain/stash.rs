@@ -2144,6 +2144,7 @@ pub(crate) fn stash_diff_stat(
     let entries = stash_diff(repo, n, options)?;
     let config = repo.config().snapshot()?;
     let whitespace = diff_options.whitespace;
+    let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(repo)?;
     let output = build_file_diffs(
         repo.odb(),
         entries,
@@ -2151,6 +2152,7 @@ pub(crate) fn stash_diff_stat(
         diff_options,
         &config,
         &repo.thread_policy(),
+        Some(path_attrs),
     )?;
     Ok(output
         .files

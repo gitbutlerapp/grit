@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use super::path_attrs::diff_attr_from_map;
 use crate::attributes::{
     collect_attrs_for_path, load_gitattributes_for_check_attr_source, load_gitattributes_for_diff,
     AttrValue, DiffAttributes, ParsedGitAttributes,
 };
 use crate::config::ConfigSet;
+use crate::crlf::DiffAttr;
 use crate::error::Result;
 use crate::objects::ObjectId;
 use crate::repo::Repository;
@@ -56,6 +58,29 @@ impl PatchFuncnameAttrs {
     /// # Errors
     ///
     /// Propagates attribute and pattern errors.
+    fn diff_attr_for_path(&self, rel_path: &str) -> DiffAttr {
+        let map = if let Some((_, parsed)) = &self.commit_tree {
+            collect_attrs_for_path(&parsed.rules, &parsed.macros, rel_path, false)
+        } else if let Some(attrs) = &self.diff_stack {
+            attrs.collect_attrs_for_path(rel_path, false)
+        } else {
+            return DiffAttr::Unspecified;
+        };
+        diff_attr_from_map(&map)
+    }
+
+    /// Whether `-diff` / `binary` forces a binary diff for `rel_path`.
+    #[must_use]
+    pub(crate) fn path_diff_forces_binary(&self, rel_path: &str) -> bool {
+        matches!(self.diff_attr_for_path(rel_path), DiffAttr::Unset)
+    }
+
+    /// Whether bare `diff` forces textual diff for `rel_path`.
+    #[must_use]
+    pub(crate) fn path_diff_forces_text(&self, rel_path: &str) -> bool {
+        matches!(self.diff_attr_for_path(rel_path), DiffAttr::Set)
+    }
+
     pub(crate) fn matcher_arc_for_path(
         &self,
         _repo: &Repository,

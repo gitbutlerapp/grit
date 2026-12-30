@@ -580,3 +580,50 @@ fn stat_pipe_column_aligns_for_wide_filenames() {
         shortlog.stdout
     );
 }
+
+#[test]
+fn diff_cached_stat_honors_binary_gitattribute() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    git(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join(".gitattributes"), "*.bin binary\n").expect("attrs");
+    git(dir.path(), &["add", "."]);
+    git(
+        dir.path(),
+        &[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    std::fs::write(dir.path().join("x.bin"), b"text\n").expect("write");
+    git(dir.path(), &["add", "x.bin"]);
+    let grit_out = grit(dir.path(), &["diff", "--cached", "--stat"]);
+    assert!(
+        grit_out.ok(),
+        "{}",
+        grit_out.dump("grit diff --cached --stat")
+    );
+    assert!(
+        grit_out.stdout.contains("x.bin"),
+        "{}",
+        grit_out.dump("binary attr cached stat path")
+    );
+    assert!(
+        grit_out.stdout.contains("Bin"),
+        "{}",
+        grit_out.dump("binary attr cached stat row")
+    );
+    let json = grit(dir.path(), &["diff", "--cached", "--stat", "--json"]);
+    assert!(json.ok(), "{}", json.dump("cached stat json"));
+    let value: serde_json::Value = serde_json::from_str(&json.stdout).expect("json");
+    let file = &value["files"][0];
+    assert_eq!(file["binary"], true);
+    assert_eq!(file["path"], "x.bin");
+    assert_eq!(value["totals"]["insertions"], 0);
+    assert_eq!(value["totals"]["deletions"], 0);
+}

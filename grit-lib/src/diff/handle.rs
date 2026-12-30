@@ -424,6 +424,7 @@ impl<'repo> Diff<'repo> {
         options: &DiffOptions,
     ) -> Result<DiffFilesOutput> {
         let config = self.repo.config().snapshot()?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(self.repo)?;
         crate::diff::files::build_file_diffs(
             self.repo.odb(),
             entries,
@@ -431,6 +432,7 @@ impl<'repo> Diff<'repo> {
             options.clone(),
             config.as_ref(),
             &self.repo.thread_policy(),
+            Some(path_attrs),
         )
     }
 
@@ -449,12 +451,14 @@ impl<'repo> Diff<'repo> {
         emit: impl FnMut(ListedFileDiff) -> Result<()>,
     ) -> Result<()> {
         let config = self.repo.config().snapshot()?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(self.repo)?;
         crate::diff::files::build_file_diffs_streaming(
             self.repo.odb(),
             entries,
             options.clone(),
             config.as_ref(),
             &self.repo.thread_policy(),
+            Some(path_attrs),
             emit,
         )
     }
@@ -483,12 +487,14 @@ impl<'repo> Diff<'repo> {
         options: &DiffOptions,
     ) -> Result<Vec<TreeDiffStructured>> {
         let config = self.repo.config().snapshot()?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(self.repo)?;
         crate::diff::tree_content::tree_diff_structured_parallel(
             self.repo.odb(),
             entries,
             config.as_ref(),
             &self.repo.thread_policy(),
             options.clone(),
+            Some(path_attrs),
         )
     }
 
@@ -505,12 +511,14 @@ impl<'repo> Diff<'repo> {
         visit: impl FnMut(TreeDiffStructured) -> Result<()>,
     ) -> Result<()> {
         let config = self.repo.config().snapshot()?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(self.repo)?;
         crate::diff::tree_content::for_each_tree_diff_structured(
             self.repo.odb(),
             entries,
             options.clone(),
             config.as_ref(),
             &self.repo.thread_policy(),
+            Some(path_attrs),
             visit,
         )
     }
@@ -531,6 +539,7 @@ impl<'repo> Diff<'repo> {
         use crate::diff::targets::{file_diff_from_tree_structured, include_file_in_diff};
 
         let config = self.repo.config().snapshot()?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(self.repo)?;
         let funcname_attrs = PatchFuncnameAttrs::load_for_diff(self.repo)?;
         crate::diff::tree_content::for_each_tree_diff_structured(
             self.repo.odb(),
@@ -538,6 +547,7 @@ impl<'repo> Diff<'repo> {
             options.clone(),
             config.as_ref(),
             &self.repo.thread_policy(),
+            Some(path_attrs),
             |t| {
                 let file =
                     file_diff_from_tree_structured(self.repo, config.as_ref(), &funcname_attrs, t);

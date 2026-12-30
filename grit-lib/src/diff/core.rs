@@ -8237,6 +8237,8 @@ pub fn read_worktree_side_bytes_for_diff(
     index_entry: Option<&IndexEntry>,
     worktree_rules: Option<&crate::worktree_rules::WorktreeRules>,
 ) -> Result<Vec<u8>> {
+    let dot_git = work_tree.join(".git");
+    let classify_git_dir = dot_git.exists().then_some(dot_git.as_path());
     Ok(load_worktree_side_for_diff(
         odb,
         work_tree,
@@ -8246,6 +8248,8 @@ pub fn read_worktree_side_bytes_for_diff(
         index_entry,
         worktree_rules,
         false,
+        None,
+        classify_git_dir,
     )?
     .0
     .data)
@@ -8270,6 +8274,8 @@ pub(crate) fn load_worktree_side_for_diff(
     index_entry: Option<&IndexEntry>,
     worktree_rules: Option<&crate::worktree_rules::WorktreeRules>,
     force_read_content: bool,
+    path_attrs: Option<&super::path_attrs::DiffPathAttrs>,
+    classify_git_dir: Option<&Path>,
 ) -> Result<(super::structured::SideBytes, bool)> {
     use super::tree_content::{side_bytes_after_blob_read, treat_side_as_binary_without_reading};
     let file_path = crate::repo_relpath::worktree_abs(work_tree, rel_path);
@@ -8294,8 +8300,20 @@ pub(crate) fn load_worktree_side_for_diff(
             false,
         ));
     }
+    if let Some(attrs) = path_attrs {
+        if !force_read_content && attrs.diff_attr_forces_binary(rel_match.as_ref()) {
+            return Ok((super::structured::SideBytes::unread(meta.len()), true));
+        }
+    }
     if !force_read_content
-        && treat_side_as_binary_without_reading(odb, meta.len(), Some(rel_match.as_ref()), false)?
+        && treat_side_as_binary_without_reading(
+            odb,
+            meta.len(),
+            Some(rel_match.as_ref()),
+            false,
+            path_attrs,
+            Some(config),
+        )?
     {
         return Ok((super::structured::SideBytes::unread(meta.len()), true));
     }
@@ -8326,7 +8344,16 @@ pub(crate) fn load_worktree_side_for_diff(
             None,
         )?
     };
-    Ok(side_bytes_after_blob_read(data, force_read_content))
+    let git_dir = classify_git_dir.or_else(|| odb.config_git_dir());
+    Ok(side_bytes_after_blob_read(
+        data,
+        force_read_content,
+        Some(rel_match.as_ref()),
+        mode,
+        path_attrs,
+        Some(config),
+        git_dir,
+    ))
 }
 
 /// Symlink target as the byte string Git hashes for the blob OID.

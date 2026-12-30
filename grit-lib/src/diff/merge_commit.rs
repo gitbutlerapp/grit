@@ -11,9 +11,9 @@ use crate::diff::combined_tree_diff::{
 use crate::diff::detail::{DiffDetail, DiffTotals, FileDiff, LineStat};
 use crate::diff::files::{build_file_diffs, DiffFilesOutput};
 use crate::diff::merge_diff::{
-    blob_text_for_diff, enrich_combined_path_renames, format_combined_binary, is_binary_for_diff,
-    read_blob_at_path,
+    blob_text_for_diff, enrich_combined_path_renames, format_combined_binary, read_blob_at_path,
 };
+use crate::diff::path_attrs::DiffPathAttrs;
 use crate::diff::{DiffEntry, DiffOptions, DiffStatus};
 use crate::error::Result;
 use crate::objects::ObjectId;
@@ -122,6 +122,7 @@ pub(crate) fn commit_diff_files(
             thread_policy,
         )?;
         let filtered = filter_entries(repo, entries, pathspecs)?;
+        let path_attrs = crate::diff::path_attrs::DiffPathAttrs::load(repo)?;
         let mut out = build_file_diffs(
             repo.odb(),
             filtered,
@@ -131,6 +132,7 @@ pub(crate) fn commit_diff_files(
                 .with_renames(crate::diff::RenameDetection::Off),
             config.as_ref(),
             thread_policy,
+            Some(path_attrs),
         )?;
         out.files.sort_by(|a, b| a.path.cmp(&b.path));
         return Ok(out);
@@ -298,6 +300,7 @@ fn combined_commit_diff_files(
     }
 
     let git_dir = repo.git_dir();
+    let path_attrs = DiffPathAttrs::load(repo)?;
     let ws = combined_ws(options);
     let context = options.context_lines;
     let par_opts = thread_policy.resolve(ParallelOp::DiffContent, config);
@@ -309,7 +312,17 @@ fn combined_commit_diff_files(
         0,
         || PackReadContextGuard::install(Arc::clone(&store)),
         |_ctx, path| {
-            combined_path_file_diff(git_dir, config, odb, path, result_tree, detail, context, ws)
+            combined_path_file_diff(
+                git_dir,
+                config,
+                odb,
+                path_attrs.as_ref(),
+                path,
+                result_tree,
+                detail,
+                context,
+                ws,
+            )
         },
     );
     let rows = match rows {
@@ -350,6 +363,7 @@ fn combined_path_file_diff(
     git_dir: &Path,
     config: &ConfigSet,
     odb: &Odb,
+    path_attrs: &DiffPathAttrs,
     path: &CombinedDiffPath,
     result_tree: ObjectId,
     detail: DiffDetail,
@@ -357,8 +371,12 @@ fn combined_path_file_diff(
     ws: CombinedDiffWsOptions,
 ) -> Result<(FileDiff, Option<LineStat>)> {
     let (parent_blobs, result_blob) = load_combined_path_blobs(odb, path, &result_tree)?;
-    let binary =
-        combined_path_is_binary_from_blobs(git_dir, &path.path, &parent_blobs, &result_blob);
+    let blob_refs: Vec<&[u8]> = parent_blobs
+        .iter()
+        .map(|b| b.as_slice())
+        .chain(std::iter::once(result_blob.as_slice()))
+        .collect();
+    let binary = path_attrs.combined_path_is_binary(git_dir, config, &path.path, &blob_refs);
     if binary {
         let parent_oids: Vec<ObjectId> = path.parents.iter().map(|s| s.oid).collect();
         let _patch = format_combined_binary(&path.path, &parent_oids, &path.merge_oid, 7, true);
@@ -436,18 +454,4 @@ fn load_combined_path_blobs(
     }
     let result_blob = read_blob_at_path(odb, result_tree, &path.path).unwrap_or_default();
     Ok((parent_blobs, result_blob))
-}
-
-fn combined_path_is_binary_from_blobs(
-    git_dir: &Path,
-    path: &str,
-    parent_blobs: &[Vec<u8>],
-    result_blob: &[u8],
-) -> bool {
-    if is_binary_for_diff(git_dir, path, result_blob) {
-        return true;
-    }
-    parent_blobs
-        .iter()
-        .any(|blob| !blob.is_empty() && is_binary_for_diff(git_dir, path, blob))
 }
