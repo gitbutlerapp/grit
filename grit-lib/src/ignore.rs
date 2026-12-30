@@ -747,10 +747,14 @@ fn load_gitignore_for_dir(
 
     if let Some(ix) = index {
         if let Some(entry) = ix.get(rel_key.as_bytes(), 0) {
-            if let Ok(obj) = repo.odb().read(&entry.oid) {
-                if obj.kind == ObjectKind::Blob {
-                    if let Ok(text) = std::str::from_utf8(&obj.data) {
-                        return parse_gitignore_content(text, source, dir, warnings);
+            // Match Git's `read_skip_worktree_file_from_index`: use index blob only when the
+            // work-tree file is missing and the entry is skip-worktree (sparse checkout).
+            if entry.skip_worktree() {
+                if let Ok(obj) = repo.odb().read(&entry.oid) {
+                    if obj.kind == ObjectKind::Blob {
+                        if let Ok(text) = std::str::from_utf8(&obj.data) {
+                            return parse_gitignore_content(text, source, dir, warnings);
+                        }
                     }
                 }
             }
@@ -1766,6 +1770,86 @@ mod per_directory_load_tests {
             .unwrap());
         assert!(matcher.gitignore_cache.contains_key("d"));
         assert!(matcher.gitignore_cache.contains_key("d/sub"));
+    }
+
+    #[test]
+    fn issue_2609_missing_gitignore_uses_index_only_for_skip_worktree() {
+        use crate::index::Index;
+        use crate::objects::{FileMode, ObjectKind};
+        use crate::RefStorageFormat;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = crate::repo::init_repository(root, false, "main", None, RefStorageFormat::Files)
+            .unwrap();
+        let index_content = b"*.o\n";
+        let worktree_content = b"*.tmp\n";
+        fs::write(root.join(".gitignore"), index_content).unwrap();
+        let oid = repo
+            .odb()
+            .write(ObjectKind::Blob, index_content)
+            .expect("write .gitignore blob");
+        let mut index = Index::new();
+        let mut gitignore_row = crate::index::IndexEntry {
+            ctime_sec: 0,
+            ctime_nsec: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            dev: 0,
+            ino: 0,
+            mode: FileMode::REGULAR,
+            uid: 0,
+            gid: 0,
+            size: index_content.len() as u32,
+            oid,
+            flags: 10,
+            flags_extended: None,
+            path: b".gitignore".to_vec(),
+            base_index_pos: 0,
+        };
+        index.add_or_replace(gitignore_row.clone());
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        fs::write(root.join("b.o"), "x\n").unwrap();
+        fs::write(root.join("b.tmp"), "x\n").unwrap();
+
+        let mut matcher = IgnoreMatcher::from_repository(&repo).unwrap();
+        assert!(
+            !matcher
+                .is_path_ignored(&repo, Some(&index), "b.o", false)
+                .unwrap(),
+            "deleted .gitignore must not apply from index without skip-worktree"
+        );
+
+        gitignore_row.set_skip_worktree(true);
+        index.add_or_replace(gitignore_row);
+        let mut matcher2 = IgnoreMatcher::from_repository(&repo).unwrap();
+        assert!(
+            matcher2
+                .is_path_ignored(&repo, Some(&index), "b.o", false)
+                .unwrap(),
+            "skip-worktree .gitignore missing on disk still applies from index"
+        );
+
+        fs::write(root.join(".gitignore"), worktree_content).unwrap();
+        let mut matcher3 = IgnoreMatcher::from_repository(&repo).unwrap();
+        let pos = index
+            .entries()
+            .iter()
+            .position(|e| e.path == b".gitignore")
+            .expect("row");
+        index.entries_mut()[pos].set_skip_worktree(true);
+        assert!(
+            !matcher3
+                .is_path_ignored(&repo, Some(&index), "b.o", false)
+                .unwrap(),
+            "work-tree .gitignore wins over skip-worktree index blob (*.o not in work tree)"
+        );
+        assert!(
+            matcher3
+                .is_path_ignored(&repo, Some(&index), "b.tmp", false)
+                .unwrap(),
+            "work-tree .gitignore rules apply, not the index blob"
+        );
     }
 }
 

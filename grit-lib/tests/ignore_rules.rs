@@ -1234,3 +1234,303 @@ fn ignorecase_case_renamed_tracked_paths_are_not_ignored_like_git() {
         .status
         .success());
 }
+
+/// Issue #2609: a tracked per-directory `.gitignore` removed from the work tree must not keep
+/// applying rules unless its index entry is skip-worktree (sparse checkout).
+fn issue_2609_deleted_gitignore_fixture(
+    name: &str,
+    nested: bool,
+    staged_only: bool,
+) -> (PathBuf, PathBuf) {
+    let home = unique_tmp("ignore", &format!("{name}-home"));
+    let root = unique_tmp("ignore", name);
+    fs::create_dir_all(&home).expect("home");
+    assert!(hermetic_git(&home, &root, &["init", "-q"]).status.success());
+    if nested {
+        fs::create_dir_all(root.join("sub")).expect("sub");
+        fs::write(root.join("sub/.gitignore"), "*.o\n").expect("nested gitignore");
+        fs::write(root.join("sub/keep.txt"), "k\n").expect("keep");
+    } else {
+        fs::write(root.join(".gitignore"), "*.o\n").expect("gitignore");
+    }
+    assert!(
+        hermetic_git(&home, &root, &["add", "-A"]).status.success(),
+        "git add"
+    );
+    if !staged_only {
+        assert!(
+            hermetic_git(&home, &root, &["commit", "-qm", "base"])
+                .status
+                .success(),
+            "git commit"
+        );
+    }
+    if nested {
+        fs::remove_file(root.join("sub/.gitignore")).expect("rm sub/.gitignore");
+        fs::write(root.join("sub/b.o"), "x\n").expect("b.o");
+    } else {
+        fs::remove_file(root.join(".gitignore")).expect("rm .gitignore");
+        fs::write(root.join("b.o"), "x\n").expect("b.o");
+    }
+    (home, root)
+}
+
+fn assert_path_not_ignored_via_check(home: &Path, root: &Path, repo: &Repository, path: &str) {
+    let index = repo
+        .index()
+        .load(&grit_lib::index::IndexLoadOptions::default())
+        .expect("index");
+    let checks = repo
+        .ignore_check(&[path.to_owned()], &index)
+        .expect("ignore_check");
+    assert_eq!(checks.len(), 1);
+    assert!(!checks[0].ignored, "ignore_check for {path}");
+    let git_map = git_check_ignore_verbose(home, root, &[path], false);
+    let git = git_map.get(path).expect("git check-ignore");
+    assert_match_eq(path, git, checks[0].ignored, &checks[0].matched);
+}
+
+fn assert_untracked_lists(home: &Path, root: &Path, paths: &[&str]) {
+    use grit_lib::porcelain::status::{StatusOptions, UntrackedMode};
+    use grit_lib::progress::{CancelToken, NullProgress};
+
+    let repo = open_at(root);
+    let model = repo
+        .status()
+        .run(
+            &StatusOptions::default().with_untracked(UntrackedMode::All),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("status");
+    let grit: std::collections::BTreeSet<String> = model.untracked.into_iter().collect();
+    let git_untracked: std::collections::BTreeSet<String> =
+        git_lines(home, root, &["status", "--porcelain", "-unormal"])
+            .iter()
+            .filter_map(|l| l.strip_prefix("?? ").map(str::to_owned))
+            .collect();
+    for path in paths {
+        assert!(
+            grit.contains(path),
+            "grit status should list {path} untracked; got {grit:?}"
+        );
+        assert!(
+            git_untracked.contains(path),
+            "git status should list {path} untracked; got {git_untracked:?}"
+        );
+    }
+    assert_eq!(grit, git_untracked, "untracked set vs git");
+}
+
+#[test]
+fn issue_2609_deleted_tracked_gitignore_lists_formerly_ignored_untracked() {
+    let (home, root) = issue_2609_deleted_gitignore_fixture("2609-root", false, false);
+    let repo = open_at(&root);
+    assert_path_not_ignored_via_check(&home, &root, &repo, "b.o");
+    assert_untracked_lists(&home, &root, &["b.o"]);
+}
+
+#[test]
+fn issue_2609_deleted_nested_gitignore_lists_formerly_ignored_untracked() {
+    let (home, root) = issue_2609_deleted_gitignore_fixture("2609-nested", true, false);
+    let repo = open_at(&root);
+    assert_path_not_ignored_via_check(&home, &root, &repo, "sub/b.o");
+    assert_untracked_lists(&home, &root, &["sub/b.o"]);
+}
+
+#[test]
+fn issue_2609_deleted_staged_only_gitignore_lists_formerly_ignored_untracked() {
+    let (home, root) = issue_2609_deleted_gitignore_fixture("2609-staged", false, true);
+    let repo = open_at(&root);
+    assert_path_not_ignored_via_check(&home, &root, &repo, "b.o");
+    assert_untracked_lists(&home, &root, &["b.o"]);
+}
+
+#[test]
+fn issue_2609_skip_worktree_deleted_gitignore_still_ignores_like_git() {
+    let (home, root) = issue_2609_deleted_gitignore_fixture("2609-skip-wt", false, false);
+    assert!(hermetic_git(
+        &home,
+        &root,
+        &["update-index", "--skip-worktree", ".gitignore"]
+    )
+    .status
+    .success());
+    let repo = open_at(&root);
+    let index = repo
+        .index()
+        .load(&grit_lib::index::IndexLoadOptions::default())
+        .expect("index");
+    let entry = index.get(b".gitignore", 0).expect("stage-0 .gitignore");
+    assert!(entry.skip_worktree());
+    let checks = repo
+        .ignore_check(&["b.o".to_owned()], &index)
+        .expect("ignore_check");
+    assert!(checks[0].ignored, "skip-worktree gitignore still applies");
+    let git_map = git_check_ignore_verbose(&home, &root, &["b.o"], false);
+    assert_match_eq("b.o", git_map.get("b.o").unwrap(), true, &checks[0].matched);
+    use grit_lib::porcelain::status::{StatusOptions, UntrackedMode};
+    use grit_lib::progress::{CancelToken, NullProgress};
+    let model = repo
+        .status()
+        .run(
+            &StatusOptions::default().with_untracked(UntrackedMode::All),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("status");
+    assert!(
+        !model.untracked.iter().any(|p| p == "b.o"),
+        "b.o should stay ignored: {:?}",
+        model.untracked
+    );
+}
+
+#[test]
+fn issue_2609_assume_unchanged_deleted_gitignore_does_not_ignore_like_git() {
+    let (home, root) = issue_2609_deleted_gitignore_fixture("2609-assume", false, false);
+    assert!(hermetic_git(
+        &home,
+        &root,
+        &["update-index", "--assume-unchanged", ".gitignore"]
+    )
+    .status
+    .success());
+    let repo = open_at(&root);
+    assert_path_not_ignored_via_check(&home, &root, &repo, "b.o");
+    assert_untracked_lists(&home, &root, &["b.o"]);
+}
+
+#[test]
+fn issue_2609_sparse_skip_gitignore_missing_on_disk_still_ignores_like_git() {
+    let home = unique_tmp("ignore", "2609-sparse-home");
+    let root = unique_tmp("ignore", "2609-sparse");
+    fs::create_dir_all(&home).expect("home");
+    assert!(hermetic_git(&home, &root, &["init", "-q"]).status.success());
+    fs::create_dir_all(root.join("skip")).expect("skip");
+    fs::write(root.join("skip/.gitignore"), "*.o\n").expect("skip gitignore");
+    fs::write(root.join("skip/b.o"), "x\n").expect("tracked o");
+    fs::write(root.join("keep.txt"), "k\n").expect("keep");
+    assert!(
+        hermetic_git(&home, &root, &["add", "-A"]).status.success(),
+        "git add"
+    );
+    assert!(
+        hermetic_git(&home, &root, &["commit", "-qm", "base"])
+            .status
+            .success(),
+        "git commit"
+    );
+    assert!(
+        hermetic_git(&home, &root, &["sparse-checkout", "init", "--cone"])
+            .status
+            .success()
+    );
+    assert!(
+        hermetic_git(&home, &root, &["sparse-checkout", "set", "keep.txt"])
+            .status
+            .success(),
+        "sparse set"
+    );
+    assert!(
+        !root.join("skip/.gitignore").exists(),
+        "sparse checkout must drop skip/.gitignore from work tree"
+    );
+    fs::write(root.join("skip/c.o"), "y\n").expect("new o under skip");
+
+    let repo = open_at(&root);
+    let index = repo
+        .index()
+        .load(&grit_lib::index::IndexLoadOptions::default())
+        .expect("index");
+    let gitignore = index
+        .get(b"skip/.gitignore", 0)
+        .expect("skip/.gitignore in index");
+    assert!(
+        gitignore.skip_worktree(),
+        "sparse-excluded .gitignore should be skip-worktree"
+    );
+    let checks = repo
+        .ignore_check(&["skip/c.o".to_owned()], &index)
+        .expect("ignore_check");
+    assert!(
+        checks[0].ignored,
+        "skip/c.o should match sparse skip/.gitignore"
+    );
+    let git_map = git_check_ignore_verbose(&home, &root, &["skip/c.o"], false);
+    assert_match_eq(
+        "skip/c.o",
+        git_map.get("skip/c.o").unwrap(),
+        true,
+        &checks[0].matched,
+    );
+}
+
+#[test]
+fn issue_2609_add_does_not_treat_b_o_as_ignored_after_gitignore_deleted() {
+    use grit_lib::porcelain::add::{StageMode, StageOptions};
+    use grit_lib::progress::{CancelToken, NullProgress};
+
+    let (home, root) = issue_2609_deleted_gitignore_fixture("2609-add", false, false);
+    let repo = open_at(&root);
+    assert!(
+        hermetic_git(&home, &root, &["add", "--dry-run", "b.o"])
+            .status
+            .success(),
+        "git add --dry-run b.o must succeed"
+    );
+    repo.index()
+        .stage(
+            &StageOptions {
+                pathspecs: vec!["b.o".to_owned()],
+                mode: StageMode::All,
+                ..StageOptions::default()
+            },
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("stage b.o after deleted .gitignore");
+}
+
+#[test]
+fn issue_2609_untracked_cache_status_after_git_written_untr() {
+    use grit_lib::index::IndexLoadOptions;
+    use grit_lib::porcelain::status::{StatusOptions, UntrackedMode};
+    use grit_lib::progress::{CancelToken, NullProgress};
+
+    let (home, root) = issue_2609_deleted_gitignore_fixture("2609-untr", false, false);
+    assert!(
+        hermetic_git(&home, &root, &["config", "core.untrackedCache", "true"])
+            .status
+            .success()
+    );
+    assert!(
+        hermetic_git(&home, &root, &["update-index", "--untracked-cache"])
+            .status
+            .success(),
+        "git writes UNTR extension"
+    );
+    let repo = open_at(&root);
+    let index = repo
+        .index()
+        .load(&IndexLoadOptions::default())
+        .expect("index");
+    assert!(
+        index.untracked_cache.is_some(),
+        "index should carry git-written UNTR"
+    );
+    assert_untracked_lists(&home, &root, &["b.o"]);
+    let model = repo
+        .status()
+        .run(
+            &StatusOptions::default().with_untracked(UntrackedMode::All),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("status with untracked cache");
+    assert!(
+        model.untracked.iter().any(|p| p == "b.o"),
+        "UNTR-backed status must list b.o: {:?}",
+        model.untracked
+    );
+}
