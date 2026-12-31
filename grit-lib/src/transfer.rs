@@ -6163,4 +6163,203 @@ mod tests {
         let decision = decide_push(&spec, repo.odb(), &bare, Some(&repo)).expect("decide");
         assert_eq!(decision.result.status, PushRefStatus::Ok);
     }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn fetch_local_explicit_oid_refspec_sha1_and_sha256() {
+        use crate::environment::RepositoryOptions;
+        use crate::fetch_request::FetchRefspecError;
+        use crate::objects::HashAlgo;
+        use crate::progress::{CancelToken, NullProgress};
+        use crate::refs::store::RefNameRef;
+        use crate::repo::{InitOptions, Repository};
+
+        for algo in [HashAlgo::Sha1, HashAlgo::Sha256] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let src_dir = tmp.path().join("source");
+            let dst_dir = tmp.path().join("client");
+            let init_opts = InitOptions::default()
+                .with_initial_branch("main")
+                .with_object_format(algo);
+            let (source, _) = Repository::init(&src_dir, &init_opts).expect("init source");
+            let (client, _) = Repository::init(&dst_dir, &init_opts).expect("init client");
+            assert_eq!(source.odb().hash_algo(), algo);
+            assert_eq!(client.odb().hash_algo(), algo);
+
+            let blob1 = source
+                .odb()
+                .write(ObjectKind::Blob, b"first\n")
+                .expect("blob1");
+            let mut tree1_raw = b"100644 file.txt\0".to_vec();
+            tree1_raw.extend_from_slice(blob1.as_bytes());
+            let tree1 = source
+                .odb()
+                .write(ObjectKind::Tree, &tree1_raw)
+                .expect("tree1");
+            let commit1_raw = format!(
+                "tree {tree1}\n\
+                 author Example <example@example.invalid> 1700000000 +0000\n\
+                 committer Example <example@example.invalid> 1700000000 +0000\n\n\
+                 initial\n"
+            );
+            let c1 = source
+                .odb()
+                .write(ObjectKind::Commit, commit1_raw.as_bytes())
+                .expect("commit1");
+            assert_eq!(c1.to_hex().len(), algo.hex_len());
+
+            let blob2 = source
+                .odb()
+                .write(ObjectKind::Blob, b"second\n")
+                .expect("blob2");
+            let mut tree2_raw = b"100644 file.txt\0".to_vec();
+            tree2_raw.extend_from_slice(blob2.as_bytes());
+            let tree2 = source
+                .odb()
+                .write(ObjectKind::Tree, &tree2_raw)
+                .expect("tree2");
+            let commit2_raw = format!(
+                "tree {tree2}\n\
+                 parent {c1}\n\
+                 author Example <example@example.invalid> 1700000001 +0000\n\
+                 committer Example <example@example.invalid> 1700000001 +0000\n\n\
+                 second\n"
+            );
+            let c2 = source
+                .odb()
+                .write(ObjectKind::Commit, commit2_raw.as_bytes())
+                .expect("commit2");
+            source
+                .references()
+                .write(RefNameRef::new("refs/heads/main").expect("ref"), c2)
+                .expect("write main");
+
+            // 1. `<oid>:` copies the commit and its tree/blob without creating any local ref.
+            let client =
+                Repository::discover(Some(&dst_dir), &RepositoryOptions::empty()).expect("open");
+            let mut opts = FetchOptions::default();
+            opts.tags = TagMode::None;
+            opts.refspecs = vec![format!("{c1}:")];
+            let outcome = client
+                .remotes()
+                .fetch_from(
+                    TransferEndpoint::Local(source.git_dir()),
+                    &mut opts,
+                    &mut NullProgress,
+                    &CancelToken::never(),
+                )
+                .unwrap_or_else(|e| panic!("{algo:?} fetch `<oid>:` failed: {e:?}"));
+
+            assert!(client.odb().exists(&c1), "{algo:?}: commit c1 copied");
+            assert!(client.odb().exists(&blob1), "{algo:?}: blob1 copied");
+            assert!(
+                !client.odb().exists(&c2),
+                "{algo:?}: commit c2 not requested"
+            );
+            assert!(
+                crate::refs::list_refs(client.git_dir(), "refs/")
+                    .expect("list_refs")
+                    .is_empty(),
+                "{algo:?}: empty destination must not create local refs"
+            );
+            assert_eq!(outcome.updates.len(), 1);
+            assert_eq!(outcome.updates[0].local_ref, None);
+            assert_eq!(outcome.updates[0].new_oid, Some(c1));
+            assert_eq!(outcome.updates[0].mode, UpdateMode::NoChangeNeeded);
+
+            // 2. `<oid>:refs/heads/imported` copies c2 and creates the destination ref.
+            let mut opts_dst = FetchOptions::default();
+            opts_dst.tags = TagMode::None;
+            opts_dst.refspecs = vec![format!("{c2}:refs/heads/imported")];
+            let outcome_dst = client
+                .remotes()
+                .fetch_from(
+                    TransferEndpoint::Local(source.git_dir()),
+                    &mut opts_dst,
+                    &mut NullProgress,
+                    &CancelToken::never(),
+                )
+                .unwrap_or_else(|e| panic!("{algo:?} fetch `<oid>:dst` failed: {e:?}"));
+            assert!(client.odb().exists(&c2), "{algo:?}: commit c2 copied");
+            assert!(client.odb().exists(&blob2), "{algo:?}: blob2 copied");
+            assert_eq!(
+                client
+                    .references()
+                    .resolve(RefNameRef::new("refs/heads/imported").expect("ref"))
+                    .expect("imported ref"),
+                c2
+            );
+            assert_eq!(outcome_dst.updates[0].mode, UpdateMode::New);
+
+            // 3. `+<oid>:refs/heads/imported` force-updates the destination back to c1.
+            let mut opts_force = FetchOptions::default();
+            opts_force.tags = TagMode::None;
+            opts_force.refspecs = vec![format!("+{c1}:refs/heads/imported")];
+            let outcome_force = client
+                .remotes()
+                .fetch_from(
+                    TransferEndpoint::Local(source.git_dir()),
+                    &mut opts_force,
+                    &mut NullProgress,
+                    &CancelToken::never(),
+                )
+                .expect("force fetch `<oid>:dst`");
+            assert_eq!(
+                client
+                    .references()
+                    .resolve(RefNameRef::new("refs/heads/imported").expect("ref"))
+                    .expect("imported ref after force"),
+                c1
+            );
+            assert_eq!(outcome_force.updates[0].mode, UpdateMode::Forced);
+
+            // 4. Negative exact OID and malformed destination refspecs are rejected; missing
+            //    ordinary ref names still return SourceNotFound.
+            for bad_spec in [format!("^{c1}"), format!("{c1}:refs/heads/bad name")] {
+                let mut bad_opts = FetchOptions::default();
+                bad_opts.tags = TagMode::None;
+                bad_opts.refspecs = vec![bad_spec.clone()];
+                let err = client
+                    .remotes()
+                    .fetch_from(
+                        TransferEndpoint::Local(source.git_dir()),
+                        &mut bad_opts,
+                        &mut NullProgress,
+                        &CancelToken::never(),
+                    )
+                    .expect_err("expected InvalidRefspec");
+                assert!(
+                    matches!(
+                        err,
+                        Error::Remote(RemoteError::FetchRefspec(
+                            FetchRefspecError::InvalidRefspec { .. }
+                        ))
+                    ),
+                    "{algo:?}: unexpected error for '{bad_spec}': {err:?}"
+                );
+            }
+
+            let mut missing_opts = FetchOptions::default();
+            missing_opts.tags = TagMode::None;
+            missing_opts.refspecs = vec!["no-such-branch:".to_owned()];
+            let missing_err = client
+                .remotes()
+                .fetch_from(
+                    TransferEndpoint::Local(source.git_dir()),
+                    &mut missing_opts,
+                    &mut NullProgress,
+                    &CancelToken::never(),
+                )
+                .expect_err("expected SourceNotFound");
+            assert!(
+                matches!(
+                    missing_err,
+                    Error::Remote(RemoteError::FetchRefspec(
+                        FetchRefspecError::SourceNotFound { ref ref_name, .. }
+                    )) if ref_name == "no-such-branch"
+                ),
+                "{algo:?}: unexpected error for missing ref: {missing_err:?}"
+            );
+        }
+    }
 }
