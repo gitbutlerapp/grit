@@ -14,6 +14,100 @@ use std::sync::{Arc, Mutex};
 
 type OffsetLookupCache = Arc<Mutex<Option<Vec<(u64, u32)>>>>;
 
+#[cfg(test)]
+mod probe {
+    use super::{PackIndexLayout, PackIndexVersion};
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static V2_OFF32_LOOKUP_READS: Cell<usize> = const { Cell::new(0) };
+        static V2_LARGE_OFFSET_LOOKUP_READS: Cell<usize> = const { Cell::new(0) };
+        static ACTIVE_LOOKUP: RefCell<Option<ActiveLookup>> = const { RefCell::new(None) };
+    }
+
+    #[derive(Clone)]
+    struct ActiveLookup {
+        storage_ptr: *const u8,
+        storage_len: usize,
+        layout: PackIndexLayout,
+    }
+
+    pub(crate) struct ActiveGuard;
+
+    impl ActiveGuard {
+        pub(crate) fn enter(storage: &[u8], layout: &PackIndexLayout) -> Self {
+            ACTIVE_LOOKUP.with(|c| {
+                *c.borrow_mut() = Some(ActiveLookup {
+                    storage_ptr: storage.as_ptr(),
+                    storage_len: storage.len(),
+                    layout: layout.clone(),
+                });
+            });
+            Self
+        }
+    }
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            ACTIVE_LOOKUP.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    fn storage_matches(bytes: &[u8], active: &ActiveLookup) -> bool {
+        bytes.as_ptr() == active.storage_ptr && bytes.len() == active.storage_len
+    }
+
+    pub(crate) fn note_storage_u32_read(bytes: &[u8], start: usize) {
+        ACTIVE_LOOKUP.with(|c| {
+            let active = c.borrow();
+            let Some(active) = active.as_ref() else {
+                return;
+            };
+            if !storage_matches(bytes, active) || active.layout.version != PackIndexVersion::V2 {
+                return;
+            }
+            let table_end = active
+                .layout
+                .off32_base
+                .saturating_add(active.layout.count.saturating_mul(4));
+            if start >= active.layout.off32_base && start.saturating_add(4) <= table_end {
+                V2_OFF32_LOOKUP_READS.with(|reads| {
+                    reads.set(reads.get().saturating_add(1));
+                });
+            }
+        });
+    }
+
+    pub(crate) fn note_storage_u64_read(bytes: &[u8], start: usize) {
+        ACTIVE_LOOKUP.with(|c| {
+            let active = c.borrow();
+            let Some(active) = active.as_ref() else {
+                return;
+            };
+            if !storage_matches(bytes, active) || active.layout.version != PackIndexVersion::V2 {
+                return;
+            }
+            let table_end = active
+                .layout
+                .large_off_base
+                .saturating_add(active.layout.large_off_count.saturating_mul(8));
+            if start >= active.layout.large_off_base && start.saturating_add(8) <= table_end {
+                V2_LARGE_OFFSET_LOOKUP_READS.with(|reads| {
+                    reads.set(reads.get().saturating_add(1));
+                });
+            }
+        });
+    }
+
+    pub(crate) fn take_v2_off32_lookup_reads() -> usize {
+        V2_OFF32_LOOKUP_READS.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn take_v2_large_offset_lookup_reads() -> usize {
+        V2_LARGE_OFFSET_LOOKUP_READS.with(|c| c.replace(0))
+    }
+}
+
 /// Minimum bytes for a v1 fanout table (256 × u32).
 const IDX_MIN_LEN: u64 = 256 * 4;
 
@@ -195,6 +289,8 @@ impl PackIndex {
                 detail: format!("index row {i} out of range in {}", self.idx_path.display()),
             }));
         }
+        #[cfg(test)]
+        let _offset_lookup_probe = probe::ActiveGuard::enter(&self.storage, &self.layout);
         match self.layout.version {
             PackIndexVersion::V1 => {
                 let start = self.layout.oid_base + i * (4 + self.layout.hash_bytes);
@@ -1022,6 +1118,8 @@ fn detect_idx_hash_bytes_v2(
 }
 
 fn read_u32_be_slice(bytes: &[u8], start: usize) -> u32 {
+    #[cfg(test)]
+    probe::note_storage_u32_read(bytes, start);
     u32::from_be_bytes([
         bytes[start],
         bytes[start + 1],
@@ -1031,6 +1129,8 @@ fn read_u32_be_slice(bytes: &[u8], start: usize) -> u32 {
 }
 
 fn read_u64_be_slice(bytes: &[u8], start: usize) -> u64 {
+    #[cfg(test)]
+    probe::note_storage_u64_read(bytes, start);
     u64::from_be_bytes([
         bytes[start],
         bytes[start + 1],
@@ -1079,6 +1179,20 @@ mod tests {
                 ObjectId::from_bytes(&bytes).unwrap()
             })
             .collect()
+    }
+
+    fn v2_lookup_off32_reads(index: &PackIndex, row: usize) -> usize {
+        let _ = probe::take_v2_off32_lookup_reads();
+        let _ = probe::take_v2_large_offset_lookup_reads();
+        let _ = index.offset_at(row).expect("lookup");
+        probe::take_v2_off32_lookup_reads()
+    }
+
+    fn v2_lookup_large_offset_reads(index: &PackIndex, row: usize) -> usize {
+        let _ = probe::take_v2_off32_lookup_reads();
+        let _ = probe::take_v2_large_offset_lookup_reads();
+        let _ = index.offset_at(row).expect("lookup");
+        probe::take_v2_large_offset_lookup_reads()
     }
 
     fn write_v2_index(path: &Path, oids: &[ObjectId]) -> PackIndex {
@@ -1528,7 +1642,6 @@ mod tests {
     #[test]
     fn v2_large_offset_table_direct_index_many_rows() {
         use crate::pack::write_v2_pack_index_from_trailer;
-        use std::time::Instant;
 
         const N: u32 = 20_000;
         let mut rows: Vec<(ObjectId, u64, u32)> = Vec::with_capacity(N as usize);
@@ -1550,19 +1663,20 @@ mod tests {
         assert_eq!(lazy.offset_at(last_row).expect("last"), last_offset);
         assert_eq!(lazy.offset_at(0).expect("first"), (1u64 << 31));
 
-        let t0 = Instant::now();
-        for _ in 0..50 {
-            let _ = lazy.offset_at(last_row).expect("last");
-        }
-        let last_elapsed = t0.elapsed();
-        let t1 = Instant::now();
-        for _ in 0..50 {
-            let _ = lazy.offset_at(0).expect("first");
-        }
-        let first_elapsed = t1.elapsed();
-        assert!(
-            last_elapsed <= first_elapsed * 10,
-            "last row lookup {last_elapsed:?} vs first {first_elapsed:?}"
+        let off32_reads_first = v2_lookup_off32_reads(&lazy, 0);
+        let off32_reads_last = v2_lookup_off32_reads(&lazy, last_row);
+        assert_eq!(
+            off32_reads_last, off32_reads_first,
+            "large-offset lookup must not scan the off32 table from row 0"
+        );
+        assert_eq!(off32_reads_first, 1, "one off32 read per offset_at lookup");
+
+        let large_reads_first = v2_lookup_large_offset_reads(&lazy, 0);
+        let large_reads_last = v2_lookup_large_offset_reads(&lazy, last_row);
+        assert_eq!(large_reads_last, large_reads_first);
+        assert_eq!(
+            large_reads_first, 1,
+            "one large-offset slot read per lookup"
         );
 
         let mut swapped = bytes;
