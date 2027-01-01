@@ -118,6 +118,16 @@ pub(crate) fn cache_tree_extension_valid(node: Option<&CacheTreeNode>) -> bool {
         .all(|child| cache_tree_extension_valid(Some(child)))
 }
 
+/// Whether `index`'s cache-tree extension is valid and rooted at `tree`.
+///
+/// Tree-vs-index diffs must only trust the index as the old tree when this holds
+/// (same rule as Git: staged edits invalidate the cache-tree root).
+#[must_use]
+pub(crate) fn index_cache_tree_matches_tree(index: &Index, tree: &ObjectId) -> bool {
+    index.cache_tree_root.as_ref() == Some(tree)
+        && cache_tree_extension_valid(index.cache_tree.as_ref())
+}
+
 /// Returns whether every node in `node` is valid and its tree object exists in `odb`.
 ///
 /// The existence check asks the object store about all tree ids in one batch

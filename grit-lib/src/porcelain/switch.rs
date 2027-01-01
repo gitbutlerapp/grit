@@ -957,9 +957,11 @@ fn plan_allow_local_tree_transition_core(
     let cancel_watch = cancel.map(|signal| signal.watch_arc());
     let from_tree_oid = from_tree.copied().or(snapshot.head_tree);
     snapshot.head_tree = from_tree_oid;
-    let trust_index_for_old_tree =
-        from_tree_oid.is_some() && !snapshot.index.entries.iter().any(|e| e.stage() != 0);
     let from_tree_ref = from_tree_oid.as_ref();
+    let trust_index_for_old_tree = from_tree_ref.is_some()
+        && !snapshot.index.entries.iter().any(|e| e.stage() != 0)
+        && from_tree_ref
+            .is_some_and(|t| crate::write_tree::index_cache_tree_matches_tree(&snapshot.index, t));
     let tree_changes = if from_tree_ref == Some(to_tree) {
         Vec::new()
     } else if snapshot.index.has_sparse_directory_placeholders() {
@@ -1741,6 +1743,131 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(wt.join("d/f0.txt")).expect("read"),
             "LOCAL EDIT\n"
+        );
+    }
+
+    fn setup_folder_then_before_branch(repo: &Repository) -> ObjectId {
+        let before_tip = commit_on_branch(repo, "main", "base", "base\n", None);
+        refs::write_ref(repo.git_dir(), "refs/heads/before", &before_tip).expect("before");
+        let wt = repo.work_tree().expect("wt");
+        std::fs::create_dir_all(wt.join("d")).expect("mkdir d");
+        std::fs::write(wt.join("d/f"), "one\n").expect("write d/f");
+        commit_on_branch(repo, "main", "d/f", "one\n", Some(before_tip));
+        before_tip
+    }
+
+    /// Regression for <https://github.com/gitbutlerapp/grit/issues/2611>.
+    #[test]
+    fn switch_wholesale_tree_delete_keeps_staged_new_file_under_removed_directory() {
+        let (_dir, repo) = init_repo();
+        let before_tip = setup_folder_then_before_branch(&repo);
+        let wt = repo.work_tree().expect("wt");
+        std::fs::write(wt.join("d/new"), "mine\n").expect("staged new");
+        let mut index = repo.load_index().expect("index");
+        let oid = repo.odb().write(ObjectKind::Blob, b"mine\n").expect("blob");
+        index.add_or_replace(
+            crate::index::entry_from_stat(
+                &wt.join("d/new"),
+                b"d/new",
+                oid,
+                crate::objects::FileMode::REGULAR,
+            )
+            .expect("entry"),
+        );
+        index.sort();
+        repo.write_index(&mut index).expect("write index");
+        assert!(
+            index.cache_tree_root.is_none(),
+            "staged add must clear cache_tree_root so wholesale delete does not trust index"
+        );
+
+        switch_repository(
+            &repo,
+            &SwitchOptions {
+                mode: SwitchMode::Existing {
+                    branch: "before".into(),
+                    oid: before_tip,
+                },
+                dry_run: false,
+                hooks: crate::hooks::PostOperationHooks::Run,
+            },
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("switch with staged new under wholesale-deleted dir");
+
+        assert!(
+            std::fs::read_to_string(wt.join("d/new"))
+                .expect("read")
+                .trim()
+                == "mine",
+            "staged new file must remain on disk"
+        );
+        let st = status(
+            &repo,
+            &StatusOptions::default(),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("status");
+        assert!(
+            st.staged.iter().any(|e| e.path() == "d/new"),
+            "d/new must still be staged, got: {:?}",
+            st.staged
+        );
+    }
+
+    /// Regression for <https://github.com/gitbutlerapp/grit/issues/2611>.
+    #[test]
+    fn switch_wholesale_tree_delete_refuses_staged_edit_under_removed_directory() {
+        let (_dir, repo) = init_repo();
+        let before_tip = setup_folder_then_before_branch(&repo);
+        let wt = repo.work_tree().expect("wt");
+        std::fs::write(wt.join("d/f"), "mine\n").expect("staged edit");
+        let mut index = repo.load_index().expect("index");
+        let oid = repo.odb().write(ObjectKind::Blob, b"mine\n").expect("blob");
+        index.add_or_replace(
+            crate::index::entry_from_stat(
+                &wt.join("d/f"),
+                b"d/f",
+                oid,
+                crate::objects::FileMode::REGULAR,
+            )
+            .expect("entry"),
+        );
+        index.sort();
+        repo.write_index(&mut index).expect("write index");
+        let head_before = resolve_head_for_repository(&repo).expect("head");
+
+        let err = switch_repository(
+            &repo,
+            &SwitchOptions {
+                mode: SwitchMode::Existing {
+                    branch: "before".into(),
+                    oid: before_tip,
+                },
+                dry_run: false,
+                hooks: crate::hooks::PostOperationHooks::Run,
+            },
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect_err("must refuse overwrite of staged edit");
+
+        assert!(matches!(
+            err,
+            Error::Worktree(WorktreeError::WouldOverwrite {
+                reason: OverwriteReason::LocalChanges,
+                ..
+            })
+        ));
+        assert_eq!(
+            resolve_head_for_repository(&repo).expect("head"),
+            head_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join("d/f")).expect("read"),
+            "mine\n"
         );
     }
 

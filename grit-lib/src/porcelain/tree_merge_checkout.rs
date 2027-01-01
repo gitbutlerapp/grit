@@ -41,7 +41,8 @@ fn tree_changes_for_clean_merge_with_snapshot(
     // Wide indexes: index-hinted diffs scan every entry; tree-only diff is cheaper for small merges.
     let trust_index = snapshot.head_tree == Some(*from_tree)
         && !snapshot.index.entries.iter().any(|e| e.stage() != 0)
-        && snapshot.index.entries.len() <= 4096;
+        && snapshot.index.entries.len() <= 4096
+        && crate::write_tree::index_cache_tree_matches_tree(&snapshot.index, from_tree);
     if trust_index {
         diff_trees_with_index(
             repo.odb(),

@@ -2471,3 +2471,128 @@ fn merge_fast_forward_keeps_files_in_uninitialized_gitlink_dir_like_git() {
     .expect("grit merge tip-b with uninitialized submodule");
     assert_eq!(uninitialized_gitlink_observed(&fixture), expected);
 }
+
+fn setup_issue_2611_folder_then_before(root: &std::path::Path) -> ObjectId {
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["config", "user.email", "t@example.com"]);
+    git(root, &["config", "user.name", "Test"]);
+    std::fs::write(root.join("base"), b"base\n").expect("base");
+    git(root, &["add", "base"]);
+    git(root, &["commit", "-qm", "base"]);
+    let before_oid =
+        ObjectId::from_hex(git(root, &["rev-parse", "HEAD"]).trim()).expect("before oid");
+    git(root, &["branch", "before"]);
+    std::fs::create_dir_all(root.join("d")).expect("mkdir d");
+    std::fs::write(root.join("d/f"), b"one\n").expect("d/f");
+    git(root, &["add", "d/f"]);
+    git(root, &["commit", "-qm", "folder"]);
+    before_oid
+}
+
+/// Regression for <https://github.com/gitbutlerapp/grit/issues/2611>.
+#[test]
+fn issue_2611_switch_keeps_staged_new_file_when_directory_removed_on_target() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let before_oid = setup_issue_2611_folder_then_before(root);
+    std::fs::write(root.join("d/new"), b"mine\n").expect("staged new");
+    git(root, &["add", "d/new"]);
+    assert!(
+        git_porcelain(root).contains("A  d/new"),
+        "expected staged new file before switch"
+    );
+
+    git(root, &["switch", "before"]);
+    let git_after = git_porcelain(root);
+    assert!(
+        git_after.contains("A  d/new") && std::path::Path::new(&root.join("d/new")).is_file(),
+        "git must keep staged new file on disk, got:\n{git_after}"
+    );
+
+    let grit_tmp = tempfile::tempdir().expect("tempdir");
+    let grit_root = grit_tmp.path();
+    let before_oid = setup_issue_2611_folder_then_before(grit_root);
+    std::fs::write(grit_root.join("d/new"), b"mine\n").expect("staged new");
+    git(grit_root, &["add", "d/new"]);
+
+    let grit_repo = Repository::open(
+        &grit_root.join(".git"),
+        &RepositoryOptions::empty().with_work_tree(grit_root),
+    )
+    .expect("open grit repo");
+    grit_repo
+        .checkout()
+        .switch(
+            &SwitchOptions::new(SwitchMode::Existing {
+                branch: "before".into(),
+                oid: before_oid,
+            }),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect("grit switch before");
+
+    assert_eq!(
+        git_porcelain(grit_root),
+        git_after,
+        "post-switch porcelain must match git"
+    );
+    git_fsck(grit_root);
+}
+
+/// Regression for <https://github.com/gitbutlerapp/grit/issues/2611>.
+#[test]
+fn issue_2611_switch_refuses_staged_edit_when_directory_removed_on_target() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    setup_issue_2611_folder_then_before(root);
+    std::fs::write(root.join("d/f"), b"mine\n").expect("staged edit");
+    git(root, &["add", "d/f"]);
+
+    let git_switch = Command::new("git")
+        .current_dir(root)
+        .args(["switch", "before"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .status()
+        .expect("git switch");
+    assert!(
+        !git_switch.success(),
+        "system git must refuse switch when staged d/f would be overwritten"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("d/f")).expect("read"),
+        "mine\n"
+    );
+
+    let grit_tmp = tempfile::tempdir().expect("tempdir");
+    let grit_root = grit_tmp.path();
+    let before_oid = setup_issue_2611_folder_then_before(grit_root);
+    std::fs::write(grit_root.join("d/f"), b"mine\n").expect("staged edit");
+    git(grit_root, &["add", "d/f"]);
+
+    let grit_repo = Repository::open(
+        &grit_root.join(".git"),
+        &RepositoryOptions::empty().with_work_tree(grit_root),
+    )
+    .expect("open grit repo");
+    let err = grit_repo
+        .checkout()
+        .switch(
+            &SwitchOptions::new(SwitchMode::Existing {
+                branch: "before".into(),
+                oid: before_oid,
+            }),
+            &mut NullProgress,
+            &CancelToken::never(),
+        )
+        .expect_err("grit must refuse staged edit under wholesale-deleted dir");
+    assert!(
+        matches!(err, Error::Worktree(WorktreeError::WouldOverwrite { .. })),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(grit_root.join("d/f")).expect("read"),
+        "mine\n"
+    );
+}
