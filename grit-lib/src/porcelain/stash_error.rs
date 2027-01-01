@@ -43,6 +43,12 @@ pub enum StashPushValidationError {
         /// Repository-relative path.
         path: String,
     },
+    /// `--staged` when a path dropped from the index still exists in the worktree (like Git's untracked-in-way refusal).
+    #[error("'{path}' already exists in working directory")]
+    StagedPathExistsInWorktree {
+        /// Repository-relative path.
+        path: String,
+    },
     /// [`crate::stash::StashPushOptions::dry_run`] on push; use preview instead.
     #[error("dry-run is not supported on push; use preview instead")]
     DryRunUsePreview,

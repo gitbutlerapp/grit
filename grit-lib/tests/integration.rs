@@ -1642,6 +1642,7 @@ mod reftable_store_git_roundtrip;
 #[cfg(feature = "full-tests")]
 #[path = "reftable_worktree_git_compat.rs"]
 mod reftable_worktree_git_compat;
+#[cfg(feature = "full-tests")]
 #[path = "reftable_worktree_head_deref.rs"]
 mod reftable_worktree_head_deref;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -2049,6 +2050,8 @@ mod stash_pop_untracked_rollback;
 #[cfg(feature = "full-tests")]
 #[path = "stash_push_modes_git_compat.rs"]
 mod stash_push_modes_git_compat;
+#[path = "stash_rm_cached_issue_2612.rs"]
+mod stash_rm_cached_issue_2612;
 #[cfg(feature = "full-tests")]
 #[path = "state_git_am_in_progress.rs"]
 mod state_git_am_in_progress;
@@ -2112,6 +2115,7 @@ mod status_unreadable_tracked_file_2107;
 #[cfg(feature = "full-tests")]
 #[path = "structured_diff_git_compat.rs"]
 mod structured_diff_git_compat;
+#[cfg(feature = "full-tests")]
 #[path = "structured_diff_invalid_utf8_git_compat.rs"]
 mod structured_diff_invalid_utf8_git_compat;
 #[path = "submodule_gitdir_sweep.rs"]

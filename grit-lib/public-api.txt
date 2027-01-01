@@ -28113,6 +28113,8 @@ pub grit_lib::stash::StashPushValidationError::InvalidSignature(grit_lib::ident:
 pub grit_lib::stash::StashPushValidationError::KeepIndexWithSelection
 pub grit_lib::stash::StashPushValidationError::StagedWithSelection
 pub grit_lib::stash::StashPushValidationError::StagedWithUntracked
+pub grit_lib::stash::StashPushValidationError::StagedPathExistsInWorktree
+pub grit_lib::stash::StashPushValidationError::StagedPathExistsInWorktree::path: alloc::string::String
 pub grit_lib::stash::StashPushValidationError::StagedWorktreeDirty
 pub grit_lib::stash::StashPushValidationError::StagedWorktreeDirty::path: alloc::string::String
 pub grit_lib::stash::StashPushValidationError::UntrackedWithSelection

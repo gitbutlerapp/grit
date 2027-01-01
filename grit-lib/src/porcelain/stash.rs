@@ -20,9 +20,10 @@ use std::io;
 use std::path::Path;
 
 use crate::diff::{
-    build_file_diffs, diff_index_to_tree, diff_index_to_worktree_with_options, diff_trees,
-    sort_entries_by_path, zero_oid, DiffDetail, DiffEntry, DiffIndexToWorktreeOptions, DiffOptions,
-    DiffStat, DiffStatus, FileStat,
+    build_file_diffs, diff_index_to_tree, diff_index_to_worktree_with_options,
+    diff_tree_to_worktree_with_git_dir_and_rules_extras, diff_trees, sort_entries_by_path,
+    zero_oid, DiffDetail, DiffEntry, DiffIndexToWorktreeOptions, DiffOptions, DiffStat, DiffStatus,
+    DiffTreeToWorktreeExtras, FileStat,
 };
 use crate::error::{ApplyError, Error, Result};
 use crate::index::{index_file_mtime, Index, IndexEntry, IndexLock};
@@ -509,6 +510,22 @@ impl StashPushOptions {
                 .into());
             }
         }
+        let head_entries = flatten_tree_full_raw_for_repo(repo, head_tree)?;
+        for path in staged {
+            let raw = storage_bytes(&path);
+            if index.get(raw.as_ref(), 0).is_some() {
+                continue;
+            }
+            if raw_flat_tree_lookup(&head_entries, raw.as_ref()).is_some() {
+                let file_path = crate::repo_relpath::worktree_abs(work_tree, &path);
+                if file_path.symlink_metadata().is_ok() {
+                    return Err(StashError::PushValidation(
+                        StashPushValidationError::StagedPathExistsInWorktree { path },
+                    )
+                    .into());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -825,24 +842,8 @@ fn staged_change_paths_for_options(
 enum StashableChanges {
     /// Index and worktree match `HEAD`, and no wanted untracked files exist.
     Nothing,
-    /// There is something to stash. `unstaged` is the index-to-worktree diff when the scan
-    /// computed one over an index that [`index_is_plain_for_stash`] accepts, so building the W
-    /// tree can reuse it instead of diffing the worktree again.
-    Found { unstaged: Option<Vec<DiffEntry>> },
-}
-
-/// Whether diffing `index` against the worktree gives the same result as diffing an index
-/// built from the tree `index` writes, seeded with its stat data: only plain stage-0 file
-/// entries, none of which carries a flag that a tree-built copy would lose.
-fn index_is_plain_for_stash(index: &Index) -> bool {
-    index.entries.iter().all(|e| {
-        e.stage() == 0
-            && e.mode != FileMode::TREE
-            && !e.skip_worktree()
-            && !e.assume_unchanged()
-            && !e.intent_to_add()
-            && !e.fsmonitor_valid()
-    })
+    /// There is something to stash.
+    Found,
 }
 
 fn has_stashable_changes(
@@ -851,24 +852,23 @@ fn has_stashable_changes(
     head_tree: &ObjectId,
     options: &StashPushOptions,
 ) -> Result<StashableChanges> {
-    let found = |unstaged: Option<Vec<DiffEntry>>| Ok(StashableChanges::Found { unstaged });
+    let found = || Ok(StashableChanges::Found);
     let mut index = repo.load_index()?;
     if options.mode == StashMode::StagedOnly {
         if staged_change_paths_for_options(repo, &index, head_tree, options)?.is_empty() {
             return Ok(StashableChanges::Nothing);
         }
-        return found(None);
+        return found();
     }
     if !diff_index_to_tree(repo.odb(), &index, Some(head_tree), true)?.is_empty() {
-        return found(None);
+        return found();
     }
-    let plain = index_is_plain_for_stash(&index);
     let include_untracked = options.include_untracked;
     let diff_opts = stash_worktree_diff_opts(repo, &index, None)?;
     let (unstaged, _) =
         diff_index_to_worktree_with_options(repo.odb(), &mut index, work_tree, diff_opts)?;
     if !unstaged.is_empty() {
-        return found(plain.then_some(unstaged));
+        return found();
     }
     if !include_untracked {
         return Ok(StashableChanges::Nothing);
@@ -895,7 +895,7 @@ fn has_stashable_changes(
     if untracked.is_empty() {
         return Ok(StashableChanges::Nothing);
     }
-    found(plain.then_some(unstaged))
+    found()
 }
 
 pub(crate) fn collect_untracked_paths(repo: &Repository, work_tree: &Path) -> Result<Vec<String>> {
@@ -925,52 +925,75 @@ pub(crate) fn collect_untracked_paths(repo: &Repository, work_tree: &Path) -> Re
         .collect())
 }
 
-/// Stage every unstaged worktree change into `index`.
+/// Paths whose worktree state belongs on stash commit W.
 ///
-/// `precomputed` is the index-to-worktree diff of an index with the same entries and stat data
-/// as `index`; when absent the diff is computed here.
-fn apply_worktree_diff_to_index(
+/// Unions index-vs-`HEAD` paths ([`diff_index_to_tree`], like `git diff-index HEAD`) with
+/// tree-vs-worktree paths for tracked index entries. The latter alone misses `rm --cached`
+/// paths whose worktree bytes still match `HEAD`; the former selects those paths and W stages
+/// the on-disk file when it exists.
+fn paths_for_stash_worktree_commit(
     repo: &Repository,
     work_tree: &Path,
+    head_tree: &ObjectId,
+    index: &Index,
+) -> Result<BTreeSet<String>> {
+    let _ = work_tree;
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    for entry in diff_index_to_tree(repo.odb(), index, Some(head_tree), true)? {
+        paths.insert(entry.path().to_string());
+    }
+    for entry in stash_head_worktree_diff_entries(repo, work_tree, head_tree, index)? {
+        paths.insert(entry.path().to_string());
+    }
+    Ok(paths)
+}
+
+/// Stage worktree files for [`paths_for_stash_worktree_commit`] into `index` for stash commit W.
+fn apply_head_worktree_diff_to_index(
+    repo: &Repository,
+    work_tree: &Path,
+    head_tree: &ObjectId,
     index: &mut Index,
-    precomputed: Option<Vec<DiffEntry>>,
+    pathspecs: Option<&[String]>,
     scope: &mut ProgressScope<'_>,
 ) -> Result<()> {
-    let index_mtime = index_file_mtime(&repo.index_path());
-    let worktree_rules = crate::worktree_rules::WorktreeRules::from_repository(repo, index)?;
-    let rules_arc = std::sync::Arc::new(std::sync::Mutex::new(worktree_rules));
-    let unstaged = match precomputed {
-        Some(unstaged) => unstaged,
-        None => {
-            let diff_opts = stash_worktree_diff_opts(repo, index, None)?;
-            diff_index_to_worktree_with_options(repo.odb(), index, work_tree, diff_opts)?.0
-        }
+    let matcher = match pathspecs {
+        Some(ps) if !ps.is_empty() => Some(pathspec_matcher(repo, ps)?),
+        _ => None,
     };
-    let mut worktree_rules = rules_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = paths_for_stash_worktree_commit(repo, work_tree, head_tree, index)?;
+    let index_mtime = index_file_mtime(&repo.index_path());
+    let mut worktree_rules = crate::worktree_rules::WorktreeRules::from_repository(repo, index)?;
     let precompose = crate::precompose_config::effective_core_precomposeunicode_with_config(
         Some(repo.git_dir()),
         Some(&worktree_rules.config_arc()),
     );
     scope
         .sink()
-        .start(ProgressPhase::StagingFiles, Some(unstaged.len() as u64));
-    for entry in unstaged {
+        .start(ProgressPhase::StagingFiles, Some(paths.len() as u64));
+    for path in paths {
         scope.poll()?;
-        scope.sink().inc(1);
-        let path = entry.path();
-        if entry.status == DiffStatus::Deleted {
-            index.remove(storage_bytes(path).as_ref());
-            continue;
+        let mode = index_stage0_mode_or_regular(index, &path);
+        if let Some(ref matcher) = matcher {
+            if !matcher.matches_entry(&path, mode) {
+                continue;
+            }
         }
-        stage_tracked_path_for_stash(
-            repo,
-            work_tree,
-            path,
-            index,
-            index_mtime,
-            &mut worktree_rules,
-            precompose,
-        )?;
+        scope.sink().inc(1);
+        let file_path = crate::repo_relpath::worktree_abs(work_tree, &path);
+        if file_path.symlink_metadata().is_ok() {
+            stage_tracked_path_for_stash(
+                repo,
+                work_tree,
+                &path,
+                index,
+                index_mtime,
+                &mut worktree_rules,
+                precompose,
+            )?;
+        } else {
+            index.remove(storage_bytes(&path).as_ref());
+        }
     }
     scope.sink().finish();
     Ok(())
@@ -1321,20 +1344,41 @@ fn apply_staged_only_reset(
     repo.write_index_with_lock(lock, &mut index, false)
 }
 
+fn stash_head_worktree_diff_entries(
+    repo: &Repository,
+    work_tree: &Path,
+    head_tree: &ObjectId,
+    index: &Index,
+) -> Result<Vec<DiffEntry>> {
+    let worktree_rules = crate::worktree_rules::WorktreeRules::from_repository(repo, index)?;
+    let extras = DiffTreeToWorktreeExtras {
+        skip_inaccessible_paths: true,
+        diagnostics: Some(repo.diagnostics()),
+        ..DiffTreeToWorktreeExtras::default()
+    };
+    diff_tree_to_worktree_with_git_dir_and_rules_extras(
+        repo.odb(),
+        Some(head_tree),
+        work_tree,
+        repo.git_dir(),
+        index,
+        repo.config().snapshot().ok().as_deref(),
+        Some(&worktree_rules),
+        extras,
+    )
+}
+
 fn tracked_stash_preview_paths(
     repo: &Repository,
     work_tree: &Path,
     head_tree: &ObjectId,
     options: &StashPushOptions,
 ) -> Result<Vec<String>> {
-    let mut index = repo.load_index()?;
+    let index = repo.load_index()?;
     let mut paths: BTreeSet<String> = BTreeSet::new();
     if options.mode != StashMode::StagedOnly {
-        let diff_opts = stash_worktree_diff_opts(repo, &index, None)?;
-        let (unstaged, _) =
-            diff_index_to_worktree_with_options(repo.odb(), &mut index, work_tree, diff_opts)?;
-        for entry in unstaged {
-            paths.insert(entry.path().to_string());
+        for path in paths_for_stash_worktree_commit(repo, work_tree, head_tree, &index)? {
+            paths.insert(path);
         }
     }
     for path in staged_change_paths_for_options(repo, &index, head_tree, options)? {
@@ -1484,7 +1528,7 @@ fn has_stashable_changes_for_pathspecs(
     options: &StashPushOptions,
 ) -> Result<bool> {
     let matcher = pathspec_matcher(repo, &options.pathspecs)?;
-    let mut index = repo.load_index()?;
+    let index = repo.load_index()?;
     let staged = diff_index_to_tree(repo.odb(), &index, Some(head_tree), true)?;
     if staged
         .iter()
@@ -1492,14 +1536,11 @@ fn has_stashable_changes_for_pathspecs(
     {
         return Ok(true);
     }
-    let diff_opts = stash_worktree_diff_opts(repo, &index, Some(&options.pathspecs))?;
-    let (unstaged, _) =
-        diff_index_to_worktree_with_options(repo.odb(), &mut index, work_tree, diff_opts)?;
-    if unstaged
-        .iter()
-        .any(|e| matcher.matches_entry(e.path(), diff_entry_path_mode(e)))
-    {
-        return Ok(true);
+    for path in paths_for_stash_worktree_commit(repo, work_tree, head_tree, &index)? {
+        let mode = index_stage0_mode_or_regular(&index, &path);
+        if matcher.matches_entry(&path, mode) {
+            return Ok(true);
+        }
     }
     if options.include_untracked {
         let untracked = filter_paths_by_pathspec(
@@ -1512,52 +1553,6 @@ fn has_stashable_changes_for_pathspecs(
         }
     }
     Ok(false)
-}
-
-fn apply_worktree_diff_to_index_for_pathspecs(
-    repo: &Repository,
-    work_tree: &Path,
-    index: &mut Index,
-    pathspecs: &[String],
-    scope: &mut ProgressScope<'_>,
-) -> Result<()> {
-    let matcher = pathspec_matcher(repo, pathspecs)?;
-    let index_mtime = index_file_mtime(&repo.index_path());
-    let diff_opts = stash_worktree_diff_opts(repo, index, Some(pathspecs))?;
-    let (unstaged, _) =
-        diff_index_to_worktree_with_options(repo.odb(), index, work_tree, diff_opts)?;
-    let mut worktree_rules = crate::worktree_rules::WorktreeRules::from_repository(repo, index)?;
-    let precompose = crate::precompose_config::effective_core_precomposeunicode_with_config(
-        Some(repo.git_dir()),
-        Some(&worktree_rules.config_arc()),
-    );
-    scope
-        .sink()
-        .start(ProgressPhase::StagingFiles, Some(unstaged.len() as u64));
-    for entry in unstaged {
-        scope.poll()?;
-        scope.sink().inc(1);
-        let path = entry.path();
-        let mode = index_stage0_mode_or_regular(index, path);
-        if !matcher.matches_entry(path, mode) {
-            continue;
-        }
-        if entry.status == DiffStatus::Deleted {
-            index.remove(storage_bytes(path).as_ref());
-            continue;
-        }
-        stage_tracked_path_for_stash(
-            repo,
-            work_tree,
-            path,
-            index,
-            index_mtime,
-            &mut worktree_rules,
-            precompose,
-        )?;
-    }
-    scope.sink().finish();
-    Ok(())
 }
 
 fn pathspecs_for_push_reset(
@@ -1684,7 +1679,6 @@ fn build_stash_commit(
     }
 
     let partial = resolve_partial_stash(repo, options)?;
-    let mut reusable_unstaged = None;
     if let Some(ref partial) = partial {
         if partial.patches.is_empty() {
             return Ok(None);
@@ -1693,11 +1687,11 @@ fn build_stash_commit(
         if !has_stashable_changes_for_pathspecs(repo, work_tree, &head_tree, options)? {
             return Ok(None);
         }
-    } else {
-        match has_stashable_changes(repo, work_tree, &head_tree, options)? {
-            StashableChanges::Nothing => return Ok(None),
-            StashableChanges::Found { unstaged } => reusable_unstaged = unstaged,
-        }
+    } else if matches!(
+        has_stashable_changes(repo, work_tree, &head_tree, options)?,
+        StashableChanges::Nothing
+    ) {
+        return Ok(None);
     }
 
     let context = stash_context_message(repo, &head, &head_oid)?;
@@ -1768,16 +1762,16 @@ fn build_stash_commit(
                 },
             )
             .map_err(StashError::Apply)?;
-        } else if pathspec_push {
-            apply_worktree_diff_to_index_for_pathspecs(
+        } else {
+            let pathspecs = pathspec_push.then_some(options.pathspecs.as_slice());
+            apply_head_worktree_diff_to_index(
                 repo,
                 work_tree,
+                &head_tree,
                 &mut w_index,
-                &options.pathspecs,
+                pathspecs,
                 scope,
             )?;
-        } else {
-            apply_worktree_diff_to_index(repo, work_tree, &mut w_index, reusable_unstaged, scope)?;
         }
         write_stash_tree_from_index(repo, &mut w_index)?
     };
