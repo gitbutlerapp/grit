@@ -90,6 +90,9 @@ mod assume_unchanged_porcelain_2521;
 #[path = "attributes_rules.rs"]
 mod attributes_rules;
 #[cfg(feature = "full-tests")]
+#[path = "autocrlf_binary_control_bytes_git_compat.rs"]
+mod autocrlf_binary_control_bytes_git_compat;
+#[cfg(feature = "full-tests")]
 #[path = "big_file_stream_git_compat.rs"]
 mod big_file_stream_git_compat;
 #[cfg(feature = "full-tests")]

@@ -3738,6 +3738,33 @@ mod tests {
         assert_eq!(repo.odb().read(&oid).unwrap().data, b"changed\n");
     }
 
+    /// Issue #2613: pseudo-binary blobs must not lose CR on `core.autocrlf=true` add.
+    #[test]
+    fn stage_keeps_pseudo_binary_crlf_with_autocrlf() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = init_repo(root);
+        fs::write(
+            root.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tautocrlf = true\n",
+        )
+        .unwrap();
+        repo.reload_config().unwrap();
+        let bytes = b"\x01\x02abc\r\n\x03\x04def\r\n";
+        fs::write(root.join("crlf.bin"), bytes).unwrap();
+
+        stage(
+            &repo,
+            &StageOptions::default(),
+            &mut NullProgress,
+            &crate::progress::CancelToken::never(),
+        )
+        .unwrap();
+        let index = repo.load_index().unwrap();
+        let oid = index.get(b"crlf.bin", 0).unwrap().oid;
+        assert_eq!(repo.odb().read(&oid).unwrap().data, bytes);
+    }
+
     fn commit_in_repo(repo: &Repository, rel_file: &str, content: &[u8], msg: &str) -> ObjectId {
         let wt = repo.work_tree().unwrap();
         let abs = wt.join(rel_file);

@@ -723,6 +723,25 @@ pub(crate) fn file_attrs_from_attr_map(
             _ => {}
         }
     }
+    // Git maps legacy `crlf` / `crlf=input` to `text` / `eol` when `text` is unspecified
+    // (`CRLF_TEXT` / `CRLF_TEXT_INPUT` in convert.c).
+    if fa.text == TextAttr::Unspecified {
+        match fa.crlf_legacy {
+            CrlfLegacyAttr::Crlf => {
+                fa.text = TextAttr::Set;
+                if fa.eol == EolAttr::Unspecified {
+                    fa.eol = EolAttr::Crlf;
+                }
+            }
+            CrlfLegacyAttr::Input => {
+                fa.text = TextAttr::Set;
+                if fa.eol == EolAttr::Unspecified {
+                    fa.eol = EolAttr::Lf;
+                }
+            }
+            CrlfLegacyAttr::Unset | CrlfLegacyAttr::Unspecified => {}
+        }
+    }
     fa
 }
 
@@ -967,31 +986,6 @@ pub fn has_lone_lf(data: &[u8]) -> bool {
         }
     }
     false
-}
-
-/// Returns true if data contains a bare CR not followed by LF (Git `text_stat.lonecr`).
-fn has_lone_cr(data: &[u8]) -> bool {
-    for i in 0..data.len() {
-        if data[i] == b'\r' && (i + 1 >= data.len() || data[i + 1] != b'\n') {
-            return true;
-        }
-    }
-    false
-}
-
-/// Git `convert.c` `will_convert_lf_to_crlf` for `CRLF_AUTO` / `CRLF_AUTO_INPUT` / `CRLF_AUTO_CRLF`:
-/// if the blob already has CRLF pairs or lone CRs, do not convert lone LFs to CRLF on checkout.
-fn auto_crlf_should_smudge_lf_to_crlf(data: &[u8]) -> bool {
-    if !has_lone_lf(data) {
-        return false;
-    }
-    if has_lone_cr(data) || has_crlf(data) {
-        return false;
-    }
-    if is_binary(data) {
-        return false;
-    }
-    true
 }
 
 /// Returns true if ALL line endings are CRLF (no lone LF).
@@ -1664,8 +1658,11 @@ pub(crate) fn git_conversion_is_identity(conv: &ConversionConfig, attrs: &FileAt
 /// loading it whole.
 ///
 /// Matches [`git_conversion_is_identity`] when line-ending rules never apply. When the only
-/// blocker is `core.autocrlf` / `text=auto` (`InputEolRule::UnlessBinary`), probes the first
-/// 8000 bytes for a NUL (same as [`is_binary`]) and allows streaming when the file is binary.
+/// blocker is `core.autocrlf` / `text=auto` (`InputEolRule::UnlessBinary`), probes up to the
+/// first 8000 bytes. Files that fit entirely in the probe use Git [`convert_is_binary`] on
+/// the whole content. Larger files use the conservative NUL-in-prefix check ([`is_binary`]),
+/// because `convert_is_binary` on a prefix alone is not safe (non-printable density is not
+/// monotonic).
 ///
 /// Returns `false` when a clean filter, `working-tree-encoding`, `ident`, or a non-binary
 /// file needs the autocrlf index guard's stage-0 blob. Binary files stream even when indexed,
@@ -1705,7 +1702,12 @@ pub(crate) fn worktree_allows_raw_byte_stream(
             file.read_exact(&mut buf).map_err(crate::error::Error::Io)?;
             file.seek(SeekFrom::Start(0))
                 .map_err(crate::error::Error::Io)?;
-            if is_binary(&buf) {
+            let probe_is_binary = if size <= 8000 {
+                convert_is_binary(&git_text_stat(&buf))
+            } else {
+                is_binary(&buf)
+            };
+            if probe_is_binary {
                 return Ok(true);
             }
             if index_entry.is_some() && clean_uses_autocrlf_index_guard(attrs, conv) {
@@ -1723,7 +1725,7 @@ fn would_convert_on_input(conv: &ConversionConfig, attrs: &FileAttrs, data: &[u8
     match input_eol_rule(conv, attrs) {
         InputEolRule::Never => false,
         InputEolRule::Always => true,
-        InputEolRule::UnlessBinary => !is_binary(data),
+        InputEolRule::UnlessBinary => !convert_is_binary(&git_text_stat(data)),
     }
 }
 
@@ -1738,12 +1740,12 @@ enum InputEolRule {
 fn input_eol_rule(conv: &ConversionConfig, attrs: &FileAttrs) -> InputEolRule {
     match attrs.crlf_legacy {
         CrlfLegacyAttr::Unset => return InputEolRule::Never,
-        CrlfLegacyAttr::Input => return InputEolRule::UnlessBinary,
+        CrlfLegacyAttr::Input => return InputEolRule::Always,
         CrlfLegacyAttr::Crlf => {
             if attrs.text == TextAttr::Unset {
                 return InputEolRule::Never;
             }
-            return InputEolRule::UnlessBinary;
+            return InputEolRule::Always;
         }
         CrlfLegacyAttr::Unspecified => {}
     }
@@ -2254,8 +2256,11 @@ pub fn should_convert_to_crlf(conv: &ConversionConfig, attrs: &FileAttrs, data: 
     }
 
     // If there's an explicit eol attribute
+    let stats = git_text_stat(data);
+    let is_bin = convert_is_binary(&stats);
+
     if attrs.eol != EolAttr::Unspecified {
-        if attrs.text == TextAttr::Auto && is_binary(data) {
+        if attrs.text == TextAttr::Auto && is_bin {
             return false;
         }
         if attrs.eol != EolAttr::Crlf {
@@ -2263,7 +2268,7 @@ pub fn should_convert_to_crlf(conv: &ConversionConfig, attrs: &FileAttrs, data: 
         }
         // `text=auto` + `eol=crlf` → Git `CRLF_AUTO_CRLF` (safe mixed handling).
         if attrs.text == TextAttr::Auto {
-            return auto_crlf_should_smudge_lf_to_crlf(data);
+            return auto_crlf_should_smudge_lf_to_crlf_from_stats(&stats);
         }
         // Explicit `eol=crlf` with `text` set, etc. → `CRLF_TEXT_CRLF` (always normalize).
         return true;
@@ -2275,22 +2280,22 @@ pub fn should_convert_to_crlf(conv: &ConversionConfig, attrs: &FileAttrs, data: 
     }
 
     if attrs.text == TextAttr::Auto {
-        if is_binary(data) {
+        if is_bin {
             return false;
         }
         if !output_eol_is_crlf(conv) {
             return false;
         }
-        return auto_crlf_should_smudge_lf_to_crlf(data);
+        return auto_crlf_should_smudge_lf_to_crlf_from_stats(&stats);
     }
 
     // No text attribute: fall back to core.autocrlf
     match conv.autocrlf {
         AutoCrlf::True => {
-            if is_binary(data) {
+            if is_bin {
                 return false;
             }
-            auto_crlf_should_smudge_lf_to_crlf(data)
+            auto_crlf_should_smudge_lf_to_crlf_from_stats(&stats)
         }
         AutoCrlf::Input | AutoCrlf::False => false,
     }
@@ -2944,6 +2949,94 @@ mod tests {
     fn test_is_binary() {
         assert!(is_binary(b"hello\0world"));
         assert!(!is_binary(b"hello world"));
+    }
+
+    /// Issue #2613: Git `convert_is_binary`, not the diff NUL-in-8000 probe, gates autocrlf.
+    #[test]
+    fn autocrlf_skips_control_byte_crlf_blob() {
+        let data = b"\x01\x02abc\r\n\x03\x04def\r\n";
+        let mut conv = ConversionConfig::from_config(&ConfigSet::new());
+        conv.autocrlf = AutoCrlf::True;
+        let attrs = FileAttrs::default();
+        let git_bytes = convert_to_git(data, "crlf.bin", &conv, &attrs).expect("clean");
+        assert_eq!(
+            git_bytes, data,
+            "add must not strip CR from pseudo-binary blobs"
+        );
+        assert!(!should_convert_to_crlf(&conv, &attrs, data));
+    }
+
+    #[test]
+    fn autocrlf_skips_when_nul_is_beyond_diff_probe() {
+        let mut data = vec![b'a'; 9000];
+        data.push(0);
+        data.push(b'\n');
+        let mut conv = ConversionConfig::from_config(&ConfigSet::new());
+        conv.autocrlf = AutoCrlf::True;
+        let attrs = FileAttrs::default();
+        assert!(!is_binary(&data), "diff NUL probe stops at 8 KiB");
+        let out = convert_to_git(&data, "late-nul", &conv, &attrs).expect("clean");
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn streaming_probe_uses_full_stats_only_when_file_fits_in_probe() {
+        use std::io::Write;
+
+        let mut conv = ConversionConfig::from_config(&ConfigSet::new());
+        conv.autocrlf = AutoCrlf::True;
+        let attrs = FileAttrs::default();
+
+        let small = tempfile::NamedTempFile::new().expect("temp");
+        small
+            .as_file()
+            .write_all(b"\x01\x02abc\r\n\x03\x04def\r\n")
+            .expect("write");
+        let mut small_file = small.reopen().expect("reopen");
+        assert!(
+            worktree_allows_raw_byte_stream(&conv, &attrs, None, &mut small_file, 14).unwrap(),
+            "small pseudo-binary may stream when whole-file stats say binary"
+        );
+
+        const LARGE: u64 = 1_100_008;
+        let mut prefix = vec![b'a'; 8000];
+        for b in prefix.iter_mut().take(63) {
+            *b = 0x01;
+        }
+        let mut large = prefix;
+        large.extend(std::iter::repeat_n(
+            b'b',
+            (LARGE as usize).saturating_sub(8000),
+        ));
+        assert!(
+            convert_is_binary(&git_text_stat(&large[..8000])),
+            "prefix alone looks binary"
+        );
+        assert!(
+            !convert_is_binary(&git_text_stat(&large)),
+            "whole file must be text after dilution"
+        );
+
+        let big = tempfile::NamedTempFile::new().expect("temp");
+        big.as_file().write_all(&large).expect("write");
+        let mut big_file = big.reopen().expect("reopen");
+        assert!(
+            !worktree_allows_raw_byte_stream(&conv, &attrs, None, &mut big_file, LARGE).unwrap(),
+            "large file must not stream when only a dense prefix looks binary"
+        );
+    }
+
+    #[test]
+    fn legacy_crlf_attr_normalizes_lf_without_binary_guard() {
+        let data = b"\x01\x02a\r\n";
+        let mut conv = ConversionConfig::from_config(&ConfigSet::new());
+        conv.autocrlf = AutoCrlf::False;
+        let mut map = std::collections::HashMap::new();
+        map.insert("crlf".to_owned(), crate::attributes::AttrValue::Set);
+        let attrs = file_attrs_from_attr_map(&map, &ConfigSet::new());
+        assert_eq!(attrs.text, TextAttr::Set);
+        let out = convert_to_git(data, "legacy", &conv, &attrs).expect("clean");
+        assert_eq!(out, b"\x01\x02a\n");
     }
 
     #[test]
